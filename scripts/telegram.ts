@@ -12,7 +12,7 @@ import { randomUUID } from "node:crypto";
 import { createAlil, debugEnabled, handleLensCommand } from "../src/app/index.ts";
 import type { ChannelBinding } from "../src/app/index.ts";
 import type { ApprovalPort, ApprovalRequest, ApprovalDecision } from "../src/policy/index.ts";
-import { TelegramClient, runTelegramLoop } from "../src/channels/telegram.ts";
+import { TelegramClient, isForwarded, runTelegramLoop } from "../src/channels/telegram.ts";
 import type { TelegramMessage, TelegramCallbackQuery } from "../src/channels/telegram.ts";
 import type { Attachment } from "../src/ingestion/index.ts";
 import type { PlanNode } from "../src/runtime/index.ts";
@@ -126,8 +126,13 @@ function saveOffset(offset: number): void {
 }
 
 async function onMessage(msg: TelegramMessage): Promise<void> {
-  const provenance = { origin: "user_channel" as const, channel: CHANNEL, sender: String(msg.from?.id ?? "") };
-  const text = (msg.text ?? "").trim();
+  // A forwarded message is someone else's words relayed by the operator: tainted, and never a command.
+  const forwarded = isForwarded(msg);
+  const provenance = {
+    origin: "user_channel" as const, channel: CHANNEL, sender: String(msg.from?.id ?? ""),
+    ...(forwarded ? { taintedBy: ["telegram:forwarded"] } : {}),
+  };
+  const text = forwarded ? "" : (msg.text ?? "").trim();
 
   const planMatch = text.match(/^\/plan(-dry)?\s+([\s\S]+)$/);
   if (planMatch) {

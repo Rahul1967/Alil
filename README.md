@@ -65,7 +65,7 @@ npm run telegram  # Telegram channel
 
 All channels share the same core, so they have identical capabilities by construction — adding a channel means implementing a binding, not changing the core.
 
-The browser channel listens on `127.0.0.1` only; set `HOST=0.0.0.0` to expose it (only behind your own auth — the page can approve actions).
+The browser channel listens on `127.0.0.1` only; set `HOST=0.0.0.0` to expose it (only behind your own auth — the page can approve actions). Every `/api` request must carry the per-launch session token the server embeds in the page, and the server answers only to `localhost`/`127.0.0.1`/`[::1]` Host names (this blocks cross-site requests and DNS rebinding); add other names the UI is reached by to `ALIL_UI_HOSTS` (comma-separated).
 
 ## Lenses
 

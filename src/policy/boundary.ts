@@ -119,8 +119,9 @@ export class PolicyBoundary implements ActionSink {
     // A standing grant can cover this without prompting — but NOT for execute-effect or
     // high/critical-risk actions. Those (e.g. shell/rm) must be approved fresh every time; a
     // broad grant must never silently auto-approve a destructive command.
-    // A `fresh` rule (e.g. a lens overlay) also opts out of grants: always ask anew.
-    const grantable = !fresh && action.effect !== "execute" && action.risk !== "high" && action.risk !== "critical";
+    // A `fresh` rule (e.g. a lens overlay) also opts out of grants: always ask anew. So does a
+    // tainted action — provenance escalated it so a human sees it, and a grant must not hide it.
+    const grantable = !fresh && !isTainted(action) && action.effect !== "execute" && action.risk !== "high" && action.risk !== "critical";
     if (grants && grantable) {
       const g = grants.match(action);
       if (g) {

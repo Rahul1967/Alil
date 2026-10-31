@@ -1,7 +1,7 @@
 import type { ActionContract } from "../../core/types.ts";
 import type { Verdict } from "../verdict.ts";
 import { deny } from "../verdict.ts";
-import { globMatch } from "../glob.ts";
+import { canonicalPath, globMatch } from "../glob.ts";
 import type { GuardHook } from "./types.ts";
 
 const CREDENTIAL_GLOBS = [
@@ -37,6 +37,18 @@ const CREDENTIAL_TOKENS: RegExp[] = [
   /[\w./-]+\.key\b/i,
 ];
 
+/** The protected pattern a path matches (raw or canonical spelling — `.env/` names `.env`), else null. */
+function credentialGlobFor(path: string): string | null {
+  const canon = canonicalPath(path);
+  return CREDENTIAL_GLOBS.find((g) => globMatch(g, path) || globMatch(g, canon)) ?? null;
+}
+
+/** True for a credential-shaped path. Directory-walking tools use it to skip such files, since the
+ * hook only sees the directory they were given, not the files they read. */
+export function isCredentialPath(path: string): boolean {
+  return credentialGlobFor(path) !== null;
+}
+
 // Arg keys treated as filesystem paths (exact glob match) vs. free-form command lines
 // (token scan) vs. URL/URI values (token scan + embedded-credential check). Anything else is
 // left alone — a `secret` substring in a message body or a memory note must NOT be hard-denied;
@@ -58,11 +70,8 @@ export const credentialBlock: GuardHook = {
     for (const [key, value] of Object.entries(action.args)) {
       if (typeof value !== "string") continue;
       if (PATH_KEYS.has(key)) {
-        for (const g of CREDENTIAL_GLOBS) {
-          if (globMatch(g, value)) {
-            return deny("hook:credential-block", `${key} matches protected pattern "${g}"`);
-          }
-        }
+        const g = credentialGlobFor(value);
+        if (g) return deny("hook:credential-block", `${key} matches protected pattern "${g}"`);
       }
       if (COMMAND_KEYS.has(key)) {
         for (const tok of CREDENTIAL_TOKENS) {

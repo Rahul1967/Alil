@@ -4,6 +4,7 @@ import type { ToolImpl, ToolContext, ValidateResult, ToolRunResult } from "./typ
 import { walkFiles } from "./walk.ts";
 import type { WalkState } from "./walk.ts";
 import { globToRegExp } from "../../policy/glob.ts";
+import { isCredentialPath } from "../../policy/hooks/credential-block.ts";
 
 interface FsGlobArgs {
   pattern: string; // e.g. "**/*.ts"
@@ -57,7 +58,7 @@ export const fsGlob: ToolImpl<FsGlobArgs> = {
     const walk: WalkState = { limited: false };
     for await (const file of walkFiles(base, undefined, walk)) {
       const rel = relative(root, file);
-      if (!re.test(rel)) continue;
+      if (!re.test(rel) || isCredentialPath(rel)) continue;
       try {
         hits.push({ path: rel, mtimeMs: Math.round((await stat(file)).mtimeMs) });
       } catch {

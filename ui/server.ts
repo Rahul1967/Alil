@@ -19,12 +19,17 @@ import { createAlil, debugEnabled, handleLensCommand } from "../src/app/index.ts
 import type { ChannelBinding } from "../src/app/index.ts";
 import type { PlanNode } from "../src/runtime/index.ts";
 import { buildDossierGraph } from "../src/dossier/index.ts";
+import { TOKEN_HEADER, allowedHosts, checkRequest, newToken, withToken } from "./request-guard.ts";
 
 const PORT = Number(process.env.PORT ?? 8787);
 // Loopback by default: the page can approve actions and inject events, so it must not be reachable
 // from the network unless the operator opts in (e.g. HOST=0.0.0.0 behind their own auth).
 const HOST = process.env.HOST ?? "127.0.0.1";
 const PUBLIC = join(dirname(fileURLToPath(import.meta.url)), "public");
+// Per-launch session token (see request-guard.ts). Extra Host names the UI may be reached by — e.g.
+// when HOST=0.0.0.0 behind a proxy — go in ALIL_UI_HOSTS (comma-separated, host or host:port).
+const guard = { token: newToken(), allowedHosts: allowedHosts(PORT, (process.env.ALIL_UI_HOSTS ?? "").split(",")) };
+const MAX_BODY_BYTES = 20 * 1024 * 1024; // a 10 MB upload is ~13.4 MB as base64
 const CHANNEL = "browser";
 const modelId = process.env.BEDROCK_MODEL_ID ?? "global.anthropic.claude-sonnet-5";
 
@@ -140,15 +145,33 @@ function humanTrigger(i: import("../src/memory/types.ts").Intention): string {
 function readBody(req: import("node:http").IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     let data = "";
-    req.on("data", (c) => (data += c));
+    req.on("data", (c) => {
+      data += c;
+      if (data.length > MAX_BODY_BYTES) {
+        reject(new Error("request body too large"));
+        req.destroy();
+      }
+    });
     req.on("end", () => resolve(data));
     req.on("error", reject);
   });
 }
 
-const server = createServer(async (req, res) => {
+async function handle(req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse): Promise<void> {
   const url = new URL(req.url ?? "/", `http://localhost:${PORT}`);
   const json = (code: number, body: unknown) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
+  // Never framed (the approval buttons can't be clickjacked) and never MIME-sniffed.
+  res.setHeader("x-frame-options", "DENY");
+  res.setHeader("content-security-policy", "frame-ancestors 'none'");
+  res.setHeader("x-content-type-options", "nosniff");
+  const refused = checkRequest({
+    method: req.method ?? "GET",
+    path: url.pathname,
+    host: req.headers.host,
+    token: req.headers[TOKEN_HEADER] as string | undefined,
+    contentType: req.headers["content-type"],
+  }, guard);
+  if (refused) return json(refused.code, { error: refused.error });
 
   // Readiness, not just "the listener is up": memory, ledger chain, background-loop heartbeats
   // (including the Telegram process's), queue, MCP. 503 when anything is broken, so a probe can tell.
@@ -430,11 +453,19 @@ const server = createServer(async (req, res) => {
   try {
     const content = await readFile(file);
     res.writeHead(200, { "content-type": MIME[extname(file)] ?? "application/octet-stream" });
-    res.end(content);
+    res.end(rel === "index.html" ? withToken(content.toString("utf8"), guard.token) : content);
   } catch {
     res.writeHead(404);
     res.end("not found");
   }
+}
+
+// A handler that throws (bad JSON, an oversized body) answers 400 instead of crashing the process.
+const server = createServer((req, res) => {
+  handle(req, res).catch((e: unknown) => {
+    if (!res.headersSent) res.writeHead(400, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: e instanceof Error ? e.message : String(e) }));
+  });
 });
 
 server.listen(PORT, HOST, () => {

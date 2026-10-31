@@ -75,6 +75,9 @@ export class PlanRunner {
 
     this.#d.world?.upsertTask({ id: taskId, goal, status: "running", provenance: { origin: "model" } });
 
+    // Plan-wide taint: once any node ingests untrusted content, every later node starts tainted.
+    // Later nodes see earlier summaries through the world model, not only their declared deps.
+    const planTaint = new Set<string>();
     let replans = 0;
     for (;;) {
       // All nodes resolved?
@@ -97,7 +100,7 @@ export class PlanRunner {
       // Execute the ready set — concurrently up to maxParallel (independent nodes; §4 subagents),
       // or sequentially when maxParallel is 1. The whole batch settles before we replan, so a
       // failure doesn't strand siblings mid-flight.
-      const failed = await this.#runReady(ready, goal);
+      const failed = await this.#runReady(ready, goal, planTaint);
 
       if (failed) {
         const outcome = await this.#tryReplan(goal, nodes, failed, replans);
@@ -113,7 +116,7 @@ export class PlanRunner {
    * drains fully) before returning, so a failing sibling never strands an in-flight one. Returns
    * the first failure (by ready-set order) if any node failed, else null.
    */
-  async #runReady(ready: PlanNode[], goal: string): Promise<ObservedFailure | null> {
+  async #runReady(ready: PlanNode[], goal: string, planTaint: Set<string>): Promise<ObservedFailure | null> {
     const limit = Math.max(1, this.#limits.maxParallel);
     let next = 0;
     const worker = async (): Promise<void> => {
@@ -123,11 +126,13 @@ export class PlanRunner {
         const node = ready[i]!;
         node.status = "running";
         this.#d.observer?.onNodeStart?.(node);
-        const outcome = await this.#d.executor.execute(node, goal);
+        const outcome = await this.#d.executor.execute(node, goal, [...planTaint]);
+        for (const s of outcome.taintedBy ?? []) planTaint.add(s);
         node.status = outcome.ok ? "done" : "failed";
         node.summary = outcome.summary;
         this.#d.observer?.onNodeDone?.(node, outcome.ok);
-        this.#d.world?.applyEvent(outcome.ok ? "step.done" : "step.failed", `${goal}: ${node.description} — ${outcome.summary}`, { origin: "model" });
+        const prov = outcome.taintedBy?.length ? { origin: "model" as const, taintedBy: outcome.taintedBy } : { origin: "model" as const };
+        this.#d.world?.applyEvent(outcome.ok ? "step.done" : "step.failed", `${goal}: ${node.description} — ${outcome.summary}`, prov);
       }
     };
     await Promise.all(Array.from({ length: Math.min(limit, ready.length) }, () => worker()));

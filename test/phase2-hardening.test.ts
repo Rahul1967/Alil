@@ -104,7 +104,8 @@ test("an ingested inbound message taints the turn's very first action", async ()
   });
   // Ambient wake: message provenance is ingested/tainted.
   await brain.run({ sessionId: "s", message: { text: "event: server alert", provenance: { origin: "ingested", ingestedFrom: "webhook:alerts" } }, history: [] });
-  assert.deepEqual(seen.find((s) => s.tool === "fs.read")!.provenance.taintedBy, ["webhook:alerts"]);
+  // The "ingested" marker keeps an ingested-origin turn out of the operator-upload exception.
+  assert.deepEqual(seen.find((s) => s.tool === "fs.read")!.provenance.taintedBy, ["webhook:alerts", "ingested"]);
 });
 
 // ─── §0.2 ingested tool-result bodies are fenced before re-entering context ───

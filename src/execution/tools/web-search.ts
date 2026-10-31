@@ -109,6 +109,9 @@ export const webSearch: ToolImpl<WebSearchArgs> = {
     return {
       summary: `web.search "${args.query}" → ${results.length} result${results.length === 1 ? "" : "s"}`,
       data: { query: args.query, results },
+      // Titles and snippets are third-party page text: ingested, so they are fenced and taint the
+      // turn exactly as a fetched page does.
+      provenance: { origin: "ingested", ingestedFrom: `search:${args.query}` },
     };
   },
 };

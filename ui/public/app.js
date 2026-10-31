@@ -2,6 +2,17 @@
 // at /api/chat, which runs the same Brain + shared memory as the terminal REPL.
 "use strict";
 
+// Every /api call carries the per-launch session token the server embedded in this page; the
+// server refuses /api requests without it (cross-site pages can't read it).
+const SESSION_TOKEN = document.querySelector('meta[name="alil-token"]')?.content ?? "";
+const nativeFetch = window.fetch.bind(window);
+window.fetch = (resource, init = {}) => {
+  if (typeof resource === "string" && resource.startsWith("/api/")) {
+    init = { ...init, headers: { ...(init.headers || {}), "x-alil-token": SESSION_TOKEN } };
+  }
+  return nativeFetch(resource, init);
+};
+
 const log = document.getElementById("log");
 const empty = document.getElementById("empty");
 const form = document.getElementById("form");

@@ -34,9 +34,19 @@ export interface ProvenanceOptions {
   operatorUpload?: (source: string) => boolean;
 }
 
+/**
+ * Tools that create a DURABLE instruction run later as its own turn. A tainted turn cannot create
+ * one (DESIGN §05): the intention is stored and fired without the creating turn's taint, so allowing
+ * it — even with approval — turns an injection into a delayed, untainted, unfenced instruction.
+ */
+const SCHEDULING_TOOLS = new Set(["remind.create"]);
+
 export function escalateForProvenance(verdict: Verdict, action: ActionContract, opts: ProvenanceOptions = {}): Verdict {
   if (!isTainted(action)) return verdict;
   const note = (base: string) => `${base} (escalated: tainted provenance)`;
+  if (SCHEDULING_TOOLS.has(action.tool) && (verdict.decision === "allow" || verdict.decision === "ask")) {
+    return { decision: "deny", reason: note("a tainted turn cannot schedule"), decidedBy: "provenance" };
+  }
 
   if (verdict.decision === "allow") {
     return { decision: "ask", reason: note(verdict.reason), decidedBy: "provenance" };

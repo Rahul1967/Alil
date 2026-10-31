@@ -52,6 +52,19 @@ export interface TelegramMessage {
   photo?: TelegramPhotoSize[]; // ascending sizes; last is largest
   chat: TelegramChat;
   from?: TelegramUser;
+  /** Set when the message was forwarded: `from` is then the forwarder, not the author. */
+  forward_origin?: { type: string };
+  /** Legacy forward fields (older Bot API). */
+  forward_from?: TelegramUser;
+  forward_date?: number;
+}
+
+/**
+ * True for a forwarded message. Its text was written by someone else and only relayed by the
+ * operator, so it is third-party content (tainted), not an operator instruction.
+ */
+export function isForwarded(msg: TelegramMessage): boolean {
+  return msg.forward_origin !== undefined || msg.forward_from !== undefined || msg.forward_date !== undefined;
 }
 
 export interface TelegramCallbackQuery {

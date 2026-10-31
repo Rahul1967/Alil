@@ -1,5 +1,6 @@
 import type { SubagentRunner } from "./subagent.ts";
 import type { NodeExecutor, PlanNode, NodeOutcome } from "./plan-types.ts";
+import { turnTaint } from "./plan-types.ts";
 import type { GuardLimits } from "./types.ts";
 
 export interface SubagentNodeExecutorOptions {
@@ -23,7 +24,7 @@ export class SubagentNodeExecutor implements NodeExecutor {
     this.#opts = opts;
   }
 
-  async execute(node: PlanNode, goal: string): Promise<NodeOutcome> {
+  async execute(node: PlanNode, goal: string, taintedBy: string[] = []): Promise<NodeOutcome> {
     const tools = typeof this.#opts.tools === "function" ? this.#opts.tools(node) : this.#opts.tools;
     try {
       const turn = await this.#runner.run({
@@ -31,11 +32,14 @@ export class SubagentNodeExecutor implements NodeExecutor {
         tools,
         ...(this.#opts.guards ? { guards: this.#opts.guards } : {}),
         label: node.id,
+        ...(taintedBy.length ? { taintedBy } : {}),
       });
+      const taint = turnTaint(turn.results, taintedBy);
+      const tainted = taint.length ? { taintedBy: taint } : {};
       const bad = turn.results.find((r) => r.outcome === "denied" || r.outcome === "error");
-      if (turn.stopReason !== "complete") return { ok: false, summary: turn.haltReason ?? `halted (${turn.stopReason})` };
-      if (bad) return { ok: false, summary: `${bad.outcome}: ${bad.summary}` };
-      return { ok: true, summary: turn.assistantText?.slice(0, 200) ?? "step complete" };
+      if (turn.stopReason !== "complete") return { ok: false, summary: turn.haltReason ?? `halted (${turn.stopReason})`, ...tainted };
+      if (bad) return { ok: false, summary: `${bad.outcome}: ${bad.summary}`, ...tainted };
+      return { ok: true, summary: turn.assistantText?.slice(0, 200) ?? "step complete", ...tainted };
     } catch (e) {
       return { ok: false, summary: `subagent error: ${(e as Error).message}` };
     }

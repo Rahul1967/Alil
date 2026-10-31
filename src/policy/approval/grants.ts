@@ -1,7 +1,7 @@
 import type { ActionContract } from "../../core/types.ts";
 import type { Clock } from "../../runtime/types.ts";
 import { systemClock } from "../../runtime/types.ts";
-import { globMatch } from "../glob.ts";
+import { pathGlobMatch } from "../glob.ts";
 import type { Grant, GrantScope } from "./types.ts";
 
 /**
@@ -27,7 +27,7 @@ export class GrantStore {
       if (g.usesRemaining <= 0) return false;
       if (g.scope.pathGlob !== undefined) {
         const path = action.args["path"];
-        if (typeof path !== "string" || !globMatch(g.scope.pathGlob, path)) return false;
+        if (typeof path !== "string" || !pathGlobMatch(g.scope.pathGlob, path)) return false;
       }
       return true;
     });

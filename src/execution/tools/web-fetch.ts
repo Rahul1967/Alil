@@ -10,6 +10,8 @@ interface WebFetchArgs {
 
 const DEFAULT_MAX_CHARS = 50_000;
 const TIMEOUT_MS = 30_000;
+/** Hard ceiling on a response body held in memory, whatever the caller asks for. */
+const MAX_BODY_BYTES = 5_000_000;
 
 /**
  * Blocks requests to loopback / link-local / private-range / reserved hosts. This is the string
@@ -169,9 +171,10 @@ export const webFetch: ToolImpl<WebFetchArgs> = {
     try {
       // safeFetch validates + resolves + pins on the initial URL and every redirect hop, so the
       // SSRF guard survives redirects and DNS rebinding.
-      const res = await safeFetch(args.url, { headers: { "user-agent": "Alil/0.1 (+personal-assistant)" } });
+      // A UTF-8 char is at most 4 bytes, so 4×maxChars bytes always covers the text returned.
+      const res = await safeFetch(args.url, { headers: { "user-agent": "Alil/0.1 (+personal-assistant)" }, maxBytes: max * 4 });
       const body = res.body;
-      const truncated = body.length > max;
+      const truncated = res.truncated || body.length > max;
       const text = truncated ? body.slice(0, max) : body;
       return {
         summary: `fetched ${args.url} → ${res.status} (${body.length} chars${truncated ? `, truncated to ${max}` : ""})`,
@@ -204,9 +207,10 @@ const MAX_REDIRECTS = 5;
  */
 export async function safeFetch(
   startUrl: string,
-  opts: { headers?: Record<string, string>; timeoutMs?: number } = {},
-): Promise<{ finalUrl: string; status: number; contentType: string | undefined; body: string }> {
+  opts: { headers?: Record<string, string>; timeoutMs?: number; maxBytes?: number } = {},
+): Promise<{ finalUrl: string; status: number; contentType: string | undefined; body: string; truncated: boolean }> {
   const timeoutMs = opts.timeoutMs ?? TIMEOUT_MS;
+  const maxBytes = Math.min(opts.maxBytes ?? MAX_BODY_BYTES, MAX_BODY_BYTES);
   const deadline = Date.now() + timeoutMs;
   let url = startUrl;
   let res: PinnedResponse;
@@ -220,12 +224,12 @@ export async function safeFetch(
       throw new Error(`blocked: "${parsed.hostname}" is a private/loopback address`);
     }
     const pinnedIp = await resolveAndValidate(parsed.hostname);
-    res = await pinnedFetch(parsed, pinnedIp, Math.max(0, deadline - Date.now()), opts.headers);
+    res = await pinnedFetch(parsed, pinnedIp, Math.max(0, deadline - Date.now()), opts.headers, maxBytes);
     if (res.status < 300 || res.status >= 400) break;
     if (!res.location) break;
     url = new URL(res.location, url).href;
   }
-  return { finalUrl: url, status: res.status, contentType: res.contentType, body: res.body };
+  return { finalUrl: url, status: res.status, contentType: res.contentType, body: res.body, truncated: res.truncated };
 }
 
 interface PinnedResponse {
@@ -233,15 +237,19 @@ interface PinnedResponse {
   location: string | null;
   contentType: string | undefined;
   body: string;
+  /** The body was cut at the byte cap. */
+  truncated: boolean;
 }
 
 /**
  * Perform ONE request to `parsed`, but connect to the pre-validated `pinnedIp` instead of
  * re-resolving the hostname (defeating DNS rebinding). The Host header and TLS SNI stay as the
  * original hostname so virtual hosting and certificate validation still work. Redirects are NOT
- * followed here — the caller re-validates each hop. Fails closed on timeout.
+ * followed here — the caller re-validates each hop. Fails closed on timeout. `timeoutMs` is an
+ * absolute deadline (a slow drip cannot outlive it), and at most `maxBytes` of body are held: a
+ * larger body is cut there and the connection dropped.
  */
-function pinnedFetch(parsed: URL, pinnedIp: string, timeoutMs: number, headers: Record<string, string> = {}): Promise<PinnedResponse> {
+export function pinnedFetch(parsed: URL, pinnedIp: string, timeoutMs: number, headers: Record<string, string> = {}, maxBytes = MAX_BODY_BYTES): Promise<PinnedResponse> {
   const isHttps = parsed.protocol === "https:";
   const requestFn = isHttps ? httpsRequest : httpRequest;
   const port = parsed.port ? Number(parsed.port) : isHttps ? 443 : 80;
@@ -261,19 +269,46 @@ function pinnedFetch(parsed: URL, pinnedIp: string, timeoutMs: number, headers: 
       },
       (res) => {
         const chunks: Buffer[] = [];
-        res.on("data", (c: Buffer) => chunks.push(c));
-        res.on("end", () =>
-          resolve({
-            status: res.statusCode ?? 0,
-            location: res.headers.location ?? null,
-            contentType: res.headers["content-type"],
-            body: Buffer.concat(chunks).toString("utf8"),
-          }),
-        );
+        let total = 0;
+        let done = false;
+        const finish = (truncated: boolean): void => {
+          if (done) return;
+          done = true;
+          clearTimeout(deadline);
+          try {
+            resolve({
+              status: res.statusCode ?? 0,
+              location: res.headers.location ?? null,
+              contentType: res.headers["content-type"],
+              body: Buffer.concat(chunks).toString("utf8"),
+              truncated,
+            });
+          } catch (e) {
+            reject(e); // never let a decode failure escape as an uncaught exception
+          }
+        };
+        res.on("data", (c: Buffer) => {
+          if (done) return;
+          const room = maxBytes - total;
+          if (c.length >= room) {
+            chunks.push(c.subarray(0, room));
+            total = maxBytes;
+            finish(true);
+            req.destroy();
+            return;
+          }
+          chunks.push(c);
+          total += c.length;
+        });
+        res.on("end", () => finish(false));
+        res.on("aborted", () => { if (!done) { done = true; reject(new Error("response aborted")); } });
+        res.on("error", (e) => { if (!done) { done = true; reject(e); } });
       },
     );
-    req.on("timeout", () => req.destroy(new Error(`timed out after ${TIMEOUT_MS}ms`)));
-    req.on("error", reject);
+    const limit = timeoutMs > 0 ? timeoutMs : 1;
+    const deadline = setTimeout(() => req.destroy(new Error(`timed out after ${limit}ms`)), limit);
+    req.on("timeout", () => req.destroy(new Error(`timed out after ${limit}ms`)));
+    req.on("error", (e) => { clearTimeout(deadline); reject(e); });
     req.end();
   });
 }

@@ -14,6 +14,8 @@ export interface SubagentSpec {
   /** Own guard budget. Defaults to DEFAULT_GUARDS; never inherits an elevated parent budget. */
   guards?: GuardLimits;
   label?: string;
+  /** Taint to seed the subagent's turn with (e.g. earlier plan nodes ingested untrusted content). */
+  taintedBy?: string[];
 }
 
 /**
@@ -121,7 +123,8 @@ export class SubagentRunner {
       ...(this.#d.observer?.(spec.label ?? spec.goal) ? { observer: this.#d.observer(spec.label ?? spec.goal)! } : {}),
     };
     const brain = new Brain({ modelId: this.#d.modelId, guards: spec.guards ?? DEFAULT_GUARDS }, this.#d.registry, ports);
-    return brain.run({ sessionId: `sub:${spec.label ?? "task"}`, message: { text: spec.goal, provenance: { origin: "model" } }, history: [] });
+    const provenance = spec.taintedBy?.length ? { origin: "model" as const, taintedBy: spec.taintedBy } : { origin: "model" as const };
+    return brain.run({ sessionId: `sub:${spec.label ?? "task"}`, message: { text: spec.goal, provenance }, history: [] });
   }
 
   /** Run many subagents concurrently with a bounded pool; results are index-aligned to `specs`. */

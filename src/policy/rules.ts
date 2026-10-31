@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { parse } from "yaml";
 import type { ActionContract, Effect, Risk } from "../core/types.ts";
-import { globMatch } from "./glob.ts";
+import { globMatch, pathGlobMatch } from "./glob.ts";
 
 export type PermissionMode = "plan" | "default" | "trusted" | "auto";
 
@@ -46,7 +46,7 @@ export function ruleApplies(rule: PolicyRule, action: ActionContract): boolean {
   if (m.minRisk !== undefined && RISK_RANK[action.risk] < RISK_RANK[m.minRisk]) return false;
   if (m.pathGlob !== undefined) {
     const path = action.args["path"];
-    if (typeof path !== "string" || !globMatch(m.pathGlob, path)) return false;
+    if (typeof path !== "string" || !pathGlobMatch(m.pathGlob, path)) return false;
   }
   if (m.args !== undefined) {
     for (const [key, glob] of Object.entries(m.args)) {

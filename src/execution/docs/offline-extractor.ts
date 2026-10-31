@@ -8,6 +8,7 @@
  * returns their (empty) text as-is rather than guessing.
  */
 import type { DocExtractor, ExtractedDoc, ExtractOptions, DocSection, RenderedPage } from "./types.ts";
+import { assertZipExpansionWithin } from "./zip-guard.ts";
 
 /** Below this many non-whitespace chars, a PDF page is treated as image-only (scanned). */
 const IMAGE_ONLY_THRESHOLD = 8;
@@ -93,6 +94,7 @@ export class OfflineDocExtractor implements DocExtractor {
   }
 
   async #docx(bytes: Uint8Array): Promise<ExtractedDoc> {
+    assertZipExpansionWithin(bytes); // bound what the parser inflates, not just the file on disk
     const mammoth = (await import("mammoth")).default;
     // Pass a tight ArrayBuffer (avoids Node's Buffer<ArrayBufferLike> generic friction).
     const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
@@ -105,6 +107,7 @@ export class OfflineDocExtractor implements DocExtractor {
   }
 
   async #xlsx(bytes: Uint8Array, opts?: ExtractOptions): Promise<ExtractedDoc> {
+    assertZipExpansionWithin(bytes); // bound what the parser inflates, not just the file on disk
     const ExcelJS = (await import("exceljs")).default;
     const wb = new ExcelJS.Workbook();
     const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
