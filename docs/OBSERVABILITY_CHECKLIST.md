@@ -168,6 +168,11 @@ Triggers: a money-moving MCP server (e.g. Kite) is added · Alil is run for some
 - [ ] Langfuse v4 / Phoenix export (OTel GenAI names, pinned commit, mapping layer)
 - [ ] Retention tiers, redaction of `argsPreview`, external anchoring of the ledger head
 
+**Later (operator, 2026-10-31):** raw telemetry is kept indefinitely (`ALIL_TELEMETRY_RETAIN_DAYS=0` in `.env`). To build when there is data to look at:
+- [ ] Daily rollup (`metrics-daily.jsonl`, one line per day, kept forever) and `npm run metrics -- --trend 30d`
+- [ ] Observability dashboard (UI page over `src/telemetry/report.ts`: trends, slowest turns, per-turn timeline)
+- [ ] A read-only `metrics` tool so Alil can answer "why was that slow?" in chat
+
 ---
 
 ## Final completion check
