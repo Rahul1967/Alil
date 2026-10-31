@@ -13,10 +13,23 @@ import { readTelemetry, summarize, turnTimeline } from "../src/telemetry/index.t
 import type { Distribution, Summary } from "../src/telemetry/index.ts";
 
 const argv = process.argv.slice(2);
+// Accept `--since 7d`, `--since=7d`, and — when typed without npm's `--` separator — the values npm
+// turns into npm_config_* variables (`npm run metrics --since=7d`, `npm run metrics --json`).
 const flag = (name: string): string | undefined => {
   const i = argv.indexOf(name);
-  return i >= 0 ? argv[i + 1] : undefined;
+  if (i >= 0) return argv[i + 1];
+  const eq = argv.find((a) => a.startsWith(`${name}=`));
+  if (eq) return eq.slice(name.length + 1);
+  const env = process.env[`npm_config_${name.replace(/^--/, "")}`];
+  return env && env !== "true" ? env : undefined;
 };
+const wantsJson = argv.includes("--json") || process.env.npm_config_json === "true";
+for (const a of argv) {
+  if (a.startsWith("--") && !/^--(since|dir|json)(=|$)/.test(a)) {
+    console.error(`unknown option ${a} — try: npm run metrics -- --since 7d | --json | turn <id>`);
+    process.exit(2);
+  }
+}
 const dir = flag("--dir") ?? join(process.env.ALIL_STATE_DIR ?? "workspace", "logs");
 
 function sinceDate(spec: string): Date | undefined {
@@ -52,7 +65,7 @@ if (argv[0] === "turn") {
 const sinceSpec = flag("--since") ?? "24h";
 const events = readTelemetry(dir, { ...(sinceDate(sinceSpec) ? { since: sinceDate(sinceSpec)! } : {}) });
 const s: Summary = summarize(events);
-if (argv.includes("--json")) { console.log(JSON.stringify(s, null, 2)); process.exit(0); }
+if (wantsJson) { console.log(JSON.stringify(s, null, 2)); process.exit(0); }
 
 if (events.length === 0) {
   console.log(`No telemetry in ${dir} for --since ${sinceSpec}. (Telemetry starts recording once the channels run this version.)`);
