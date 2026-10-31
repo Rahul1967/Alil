@@ -30,7 +30,9 @@ export interface ObservabilityOptions {
 
 export function buildTelemetry(opts: ObservabilityOptions): Telemetry {
   if (opts.telemetry instanceof Telemetry) return opts.telemetry;
-  if (opts.telemetry === false || process.env.ALIL_TELEMETRY === "0") return Telemetry.noop(opts.process);
+  // Off under `node --test` unless a test injects its own: test runs must not write into the real
+  // workspace/logs (and skew `npm run metrics`).
+  if (opts.telemetry === false || process.env.ALIL_TELEMETRY === "0" || process.env.NODE_TEST_CONTEXT) return Telemetry.noop(opts.process);
   const dir = telemetryDir(opts.stateDir);
   pruneTelemetry(dir, Number(process.env.ALIL_TELEMETRY_RETAIN_DAYS ?? 30));
   try {
