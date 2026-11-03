@@ -86,6 +86,9 @@ export interface McpServerConfig {
   guardUrls?: boolean;
   /** Per-call timeout (ms). Defaults: stdio 30m-ish is too long for an assistant; we use 30s. */
   timeoutMs?: number;
+  /** Most characters of one result handed to the model (default 20 000; the rest is cut with a note).
+   * A crawled page can be 150k chars — the whole of it rides in every later model call of the turn. */
+  maxResultChars?: number;
   /** Effect ceiling: even if a tool claims read-only, never classify below this. Optional hardening. */
   minEffect?: Effect;
   /**

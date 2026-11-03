@@ -40,6 +40,11 @@ export interface ApprovalRequest {
   reason: string;
   /** The tool's own note for the operator (ToolImpl.advise), shown beside the reason. */
   advice?: string;
+  /** Whether a standing grant (ApprovalDecision.scope) would be honoured for this action. A channel
+   * must not offer a grant when false — the boundary would drop it. */
+  grantable?: boolean;
+  /** When not grantable: why, in plain words, for the prompt. */
+  notGrantableBecause?: string;
 }
 
 /**
