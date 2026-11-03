@@ -172,6 +172,7 @@ Triggers: a money-moving MCP server (e.g. Kite) is added · Alil is run for some
 - [ ] Daily rollup (`metrics-daily.jsonl`, one line per day, kept forever) and `npm run metrics -- --trend 30d`
 - [ ] Observability dashboard (UI page over `src/telemetry/report.ts`: trends, slowest turns, per-turn timeline)
 - [ ] A read-only `metrics` tool so Alil can answer "why was that slow?" in chat
+- [ ] **Run Alil as systemd user services** (`alil-telegram.service`, `alil-ui.service` in `~/.config/systemd/user/`, `Restart=always`, `RestartSec=10`, `After=network-online.target`; `loginctl enable-linger user` so they run without a login). Today both run as children of a Claude Code session: a closed session, a reboot or a crash stops them with nothing to restart them. Switch over with ~10 s downtime: write the units → stop the session-owned processes → `systemctl --user enable --now alil-telegram alil-ui` → check `/api/health` and the `telegram.poll` heartbeat. Logs: `journalctl --user -u alil-telegram -f`.
 
 ---
 
