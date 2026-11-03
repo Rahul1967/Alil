@@ -29,10 +29,14 @@ interface SearchResult {
 const DEFAULT_MAX_RESULTS = 5;
 const HARD_MAX = 20;
 const TIMEOUT_MS = 15_000;
-// Bing's HTML SERP responds 200 with parseable organic results to a plain browser-like GET, unlike
-// DuckDuckGo's html/lite endpoints which now answer 202 with a challenge page (no results) to any
-// server-side request. A realistic desktop user-agent avoids the trivial bot heuristic.
+// Two keyless HTML endpoints, asked in order (see ENGINES). As of 2026-11-03 DuckDuckGo's html
+// endpoint answers a plain GET with results for the whole query; Bing answers scripted multi-word
+// queries for the first word only, so it is the fallback behind an off-topic guard. Earlier (2026-09)
+// it was the other way round — DuckDuckGo served a 202 challenge — hence both, in either state.
+// A realistic desktop user-agent avoids the trivial bot heuristic.
 const ENDPOINT = "https://www.bing.com/search";
+const DDG_ENDPOINT = "https://html.duckduckgo.com/html/";
+const BRAVE_ENDPOINT = "https://api.search.brave.com/res/v1/web/search";
 const USER_AGENT =
   "Mozilla/5.0 (X11; Linux x86_64; rv:121.0) Gecko/20100101 Firefox/121.0";
 
@@ -68,53 +72,181 @@ export const webSearch: ToolImpl<WebSearchArgs> = {
 
   async run(args: WebSearchArgs, _ctx: ToolContext): Promise<ToolRunResult> {
     const limit = args.maxResults ?? DEFAULT_MAX_RESULTS;
-    let html: string;
-    let status: number;
-    try {
-      const url = `${ENDPOINT}?q=${encodeURIComponent(args.query)}&count=${Math.min(limit, HARD_MAX)}`;
-      // Reuse the hardened egress path: resolve + validate + pin the search host, and re-validate
-      // every redirect hop through isPrivateHost, so search shares web.fetch's SSRF/DNS-rebind
-      // guard rather than issuing an unchecked request.
-      const res = await fetcher(url, {
-        timeoutMs: TIMEOUT_MS,
-        headers: {
-          "user-agent": USER_AGENT,
-          accept: "text/html,application/xhtml+xml",
-          "accept-language": "en-US,en;q=0.9",
-        },
-      });
-      status = res.status;
-      html = res.body;
-    } catch (e) {
-      throw new Error(`search failed: ${(e as Error).message}`);
+    // Engines in order. Each either returns on-topic results or throws why it couldn't; the next
+    // engine is tried. Only when every engine fails does the tool fail — honestly, naming each.
+    const failures: string[] = [];
+    for (const engine of ENGINES) {
+      try {
+        const results = offTopicGuard(args.query, await engine.search(args.query, limit), engine.name);
+        return {
+          summary: `web.search "${args.query}" → ${results.length} result${results.length === 1 ? "" : "s"} (${engine.name})`,
+          data: { query: args.query, engine: engine.name, results },
+          // Titles and snippets are third-party page text: ingested, so they are fenced and taint the
+          // turn exactly as a fetched page does.
+          provenance: { origin: "ingested", ingestedFrom: `search:${args.query}` },
+        };
+      } catch (e) {
+        failures.push(`${engine.name}: ${(e as Error).message}`);
+      }
     }
-
-    // Fail honestly. A non-OK status, a bot-challenge page, or a zero-result parse must NOT be
-    // reported as a clean "0 results" — that would tell the model "nothing exists" when the truth
-    // is "search didn't run". Surface it as an error so the model retries or says search is down,
-    // rather than confabulating an empty world (grounding, DESIGN §10a).
-    if (status >= 400) {
-      throw new Error(`search failed: search engine returned HTTP ${status}`);
-    }
-    if (isChallengePage(html)) {
-      throw new Error("search failed: the search engine served an anti-bot challenge instead of results");
-    }
-
-    const results = parseBing(html, limit);
-    if (results.length === 0) {
-      throw new Error(
-        "search failed: no parseable results (the query may be too narrow, or the result layout changed) — try rephrasing the query",
-      );
-    }
-    return {
-      summary: `web.search "${args.query}" → ${results.length} result${results.length === 1 ? "" : "s"}`,
-      data: { query: args.query, results },
-      // Titles and snippets are third-party page text: ingested, so they are fenced and taint the
-      // turn exactly as a fetched page does.
-      provenance: { origin: "ingested", ingestedFrom: `search:${args.query}` },
-    };
+    throw new Error(`search failed — ${failures.join("; ")}`);
   },
 };
+
+let ddgRetryMs = 2_000;
+/** Test seam: the pause before DuckDuckGo's single retry after a 202. Returns a restore function. */
+export function __setSearchRetryMs(ms: number): () => void {
+  const prev = ddgRetryMs;
+  ddgRetryMs = ms;
+  return () => { ddgRetryMs = prev; };
+}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Brave Search API (JSON). Key from BRAVE_SEARCH_API_KEY; sent only to api.search.brave.com. */
+async function braveSearch(query: string, limit: number, key: string): Promise<SearchResult[]> {
+  let res: { status: number; body: string };
+  try {
+    res = await fetcher(`${BRAVE_ENDPOINT}?q=${encodeURIComponent(query)}&count=${Math.min(limit, HARD_MAX)}`, {
+      timeoutMs: TIMEOUT_MS,
+      headers: { accept: "application/json", "x-subscription-token": key },
+    });
+  } catch (e) {
+    throw new Error(`request failed: ${(e as Error).message}`);
+  }
+  if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
+  let json: { web?: { results?: Array<{ title?: string; url?: string; description?: string }> } };
+  try { json = JSON.parse(res.body); } catch { throw new Error("unparseable response"); }
+  const results = (json.web?.results ?? [])
+    .filter((r) => typeof r.url === "string" && /^https?:\/\//.test(r.url) && r.title)
+    .slice(0, limit)
+    .map((r) => ({ title: stripHtml(r.title!), url: r.url!, snippet: stripHtml(r.description ?? "") }));
+  if (results.length === 0) throw new Error("no results");
+  return results;
+}
+
+interface Engine {
+  name: string;
+  search(query: string, limit: number): Promise<SearchResult[]>;
+}
+
+const HEADERS = {
+  "user-agent": USER_AGENT,
+  accept: "text/html,application/xhtml+xml",
+  "accept-language": "en-US,en;q=0.9",
+};
+
+/**
+ * Fetch a results page through the hardened egress path (resolve + validate + pin the host,
+ * re-validate every redirect), then fail honestly: a non-OK status, a bot-challenge page, or an
+ * empty parse is an error — never a clean "0 results", which would tell the model "nothing exists"
+ * when the truth is "search didn't run" (grounding, DESIGN §10a).
+ */
+async function fetchResults(url: string, parse: (html: string) => SearchResult[]): Promise<SearchResult[]> {
+  let res: { status: number; body: string };
+  try {
+    res = await fetcher(url, { timeoutMs: TIMEOUT_MS, headers: HEADERS });
+  } catch (e) {
+    throw new Error(`request failed: ${(e as Error).message}`);
+  }
+  if (res.status >= 400) throw new Error(`search engine returned HTTP ${res.status}`);
+  if (res.status !== 200) throw new Error(`search engine returned HTTP ${res.status} (no results page)`);
+  if (isChallengePage(res.body)) throw new Error("the search engine served an anti-bot challenge instead of results");
+  const results = parse(res.body);
+  if (results.length === 0) {
+    throw new Error("no parseable results (the query may be too narrow, or the result layout changed) — try rephrasing the query");
+  }
+  return results;
+}
+
+// An API engine first when a key is configured (reliable, not scraped); then DuckDuckGo's HTML
+// endpoint, which answers a plain GET with results for the whole query but rate-limits bursts with a
+// 202; then Bing's HTML SERP, which often answers a multi-word query for its first word only — so it
+// is last, behind the off-topic guard.
+const ENGINES: Engine[] = [
+  {
+    name: "brave",
+    search: async (q, limit) => {
+      const key = process.env.BRAVE_SEARCH_API_KEY;
+      if (!key) throw new Error("not configured (set BRAVE_SEARCH_API_KEY)");
+      return braveSearch(q, limit, key);
+    },
+  },
+  {
+    name: "duckduckgo",
+    search: async (q, limit) => {
+      const url = `${DDG_ENDPOINT}?q=${encodeURIComponent(q).replace(/%20/g, "+")}`;
+      try {
+        return await fetchResults(url, (h) => parseDuckDuckGo(h, limit));
+      } catch (e) {
+        // A 202 is DuckDuckGo's burst limit: wait once, politely, then give up to the next engine.
+        if (!/HTTP 202/.test((e as Error).message)) throw e;
+        await sleep(ddgRetryMs);
+        return fetchResults(url, (h) => parseDuckDuckGo(h, limit));
+      }
+    },
+  },
+  {
+    name: "bing",
+    search: (q, limit) => fetchResults(`${ENDPOINT}?q=${encodeURIComponent(q)}&count=${Math.min(limit, HARD_MAX)}`, (h) => parseBing(h, limit)),
+  },
+];
+
+const STOPWORDS = new Set(["the", "and", "for", "with", "best", "top", "how", "what", "who", "are", "from", "near", "about", "site"]);
+
+/**
+ * Reject a results page that ignores the query: with at least two content words beyond the first,
+ * if no result mentions any of them, the engine answered a different (shorter) question. The first
+ * word is excluded because that is exactly the word a degraded engine still matches.
+ */
+function offTopicGuard(query: string, results: SearchResult[], engine: string): SearchResult[] {
+  const words = query.toLowerCase().replace(/site:\S+/g, " ").match(/[\p{L}\p{N}]+/gu) ?? [];
+  const rest = [...new Set(words.slice(1).filter((w) => w.length >= 3 && !STOPWORDS.has(w)))];
+  if (rest.length < 2) return results;
+  const hit = results.some((r) => {
+    const text = `${r.title} ${r.snippet} ${r.url}`.toLowerCase();
+    return rest.some((w) => text.includes(w));
+  });
+  if (!hit) throw new Error(`${engine} returned off-topic results (none mention ${rest.slice(0, 4).join(", ")})`);
+  return results;
+}
+
+/**
+ * Parse DuckDuckGo's HTML results. Each organic result is a `result results_links …` block (ads carry
+ * `result--ad` and are skipped); the link is `a.result__a`, whose href is a `//duckduckgo.com/l/?uddg=`
+ * redirect carrying the real URL; the snippet is `a.result__snippet`.
+ */
+function parseDuckDuckGo(html: string, limit: number): SearchResult[] {
+  const out: SearchResult[] = [];
+  const blocks = html.split(/<div class="result results_links/).slice(1);
+  for (const seg of blocks) {
+    if (out.length >= limit) break;
+    if (/^[^>]*result--ad/.test(seg)) continue;
+    const a = seg.match(/<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/)
+      ?? seg.match(/<a[^>]*href="([^"]+)"[^>]*class="result__a"[^>]*>([\s\S]*?)<\/a>/);
+    if (!a) continue;
+    const url = decodeDdgHref(decodeEntities(a[1] ?? ""));
+    const title = stripHtml(a[2] ?? "");
+    if (!url || !title) continue;
+    const snip = seg.match(/<a[^>]*class="result__snippet"[^>]*>([\s\S]*?)<\/a>/);
+    out.push({ title, url, snippet: snip ? stripHtml(snip[1] ?? "") : "" });
+  }
+  return out;
+}
+
+/** `//duckduckgo.com/l/?uddg=<encoded target>&rut=…` → the target; a direct http(s) href is kept. */
+function decodeDdgHref(href: string): string {
+  try {
+    const u = new URL(href, "https://duckduckgo.com");
+    const target = u.hostname.endsWith("duckduckgo.com") ? u.searchParams.get("uddg") : u.href;
+    return target && /^https?:\/\//.test(target) ? target : "";
+  } catch {
+    return "";
+  }
+}
+
+function decodeEntities(s: string): string {
+  return s.replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#x27;|&#39;/g, "'");
+}
 
 /** True when the page looks like a bot/consent challenge rather than a results page. */
 function isChallengePage(html: string): boolean {

@@ -31,12 +31,14 @@ const approvals: ApprovalPort = {
     );
     let ans: string;
     try {
-      ans = (await rl.question("    [y] once  [g] grant 10×/30m  [n] deny › ")).trim().toLowerCase();
+      // Offer a grant only when the boundary would honour it; otherwise say why there is none.
+      if (!req.grantable && req.notGrantableBecause) console.log(`    (no grant: ${req.notGrantableBecause})`);
+      ans = (await rl.question(req.grantable ? "    [y] once  [g] grant 10×/30m  [n] deny › " : "    [y] once  [n] deny › ")).trim().toLowerCase();
     } catch {
       return { approved: false, outcome: "unreachable", reason: "no input" };
     }
     if (ans === "y") return { approved: true };
-    if (ans === "g") return { approved: true, scope: { tool: a.tool, maxUses: 10, ttlMs: 30 * 60_000, task: "repl-session" } };
+    if (ans === "g" && req.grantable) return { approved: true, scope: { tool: a.tool, maxUses: 10, ttlMs: 30 * 60_000, task: "repl-session" } };
     return { approved: false, outcome: "declined", reason: "operator declined" };
   },
 };

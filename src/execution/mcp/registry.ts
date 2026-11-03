@@ -4,6 +4,9 @@ import type {
 } from "./types.ts";
 import { CircuitBreaker } from "../../reliability/index.ts";
 import { reportError } from "../../telemetry/index.ts";
+
+/** Default cap on one MCP result handed to the model (see McpServerConfig.maxResultChars). */
+export const DEFAULT_MAX_RESULT_CHARS = 20_000;
 import { DEFAULT_MCP_RELIABILITY, classifyMcpTool, parsePinned } from "./types.ts";
 import { createHash } from "node:crypto";
 import { guardUrlArgs, type HostCheck } from "./url-guard.ts";
@@ -167,6 +170,12 @@ export class McpRegistry {
     const cfg = this.#configs.get(server);
     if (!cfg || cfg.enabled === false || !cfg.tools || !Object.hasOwn(cfg.tools, name)) return null;
     return parsePinned(cfg.tools[name]);
+  }
+
+  /** The most result characters mcp.call hands the model for this server. */
+  maxResultChars(server: string): number {
+    const n = this.#configs.get(server)?.maxResultChars;
+    return typeof n === "number" && n > 0 ? n : DEFAULT_MAX_RESULT_CHARS;
   }
 
   /** Effect/risk classification for a tool, so mcp.call can build the ActionContract for the boundary. */

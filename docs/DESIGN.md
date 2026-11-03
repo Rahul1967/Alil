@@ -146,6 +146,10 @@ operator`), `timeout` (nobody answered → `resolution: timeout, by: harness`) o
 outcome is recorded as `by: unknown` — the record never claims a human acted when none did. Every
 resolved approval also records `approvalWaitMs`.
 
+Each approval request also says whether a standing grant would be honoured (`grantable`) and, if
+not, why (`notGrantableBecause`): a tainted, high-risk, execute or `fresh` action is approved every
+time, so a channel must not offer a grant for it (the terminal shows `[g]` only when it would work).
+
 ### Approval binding (TOCTOU defense)
 
 A grant is bound to a canonical execution context — working directory, exact arguments, environment
@@ -454,6 +458,9 @@ provider prompt-caching isn't invalidated. Design properties:
   a call that fails all its retries is one failure — and has a real half-open state: after the
   cool-down exactly one probe goes through; its failure re-opens at once, its success closes. MCP's
   `isError:true` is a normal response surfaced as a recoverable observation, not a transport error.
+- **Bounded results.** One `mcp.call` result is cut to `maxResultChars` (default 20 000, per-server in
+  `config/mcp.json`) with a note saying how much was dropped and how to narrow the call — a crawled
+  page can be 150k chars, and the result is replayed in every later model call of the turn.
 - **Conservative classification.** A tool is `read`/low only if it declares `readOnlyHint`;
   everything else is a `write` (destructive → high). Server `minEffect` can only raise caution.
 - **Transport-isolated.** The MCP SDK lives behind one `McpTransport` adapter (stdio,
@@ -1011,6 +1018,11 @@ hash-chained ledger; security-critical slices get an adversarial test *before* t
     fully local, no-third-party path — aligns with files-are-truth/local-first.
   - Trade-off to gate on: any hosted reader/search backend means target URLs and queries leave the
     machine to that provider, so these stay explicit/opt-in behind the boundary, never the default.
+  - **Done 2026-11-03 for `web.search`:** engines are tried in order — the Brave Search API when
+    `BRAVE_SEARCH_API_KEY` is set, then DuckDuckGo's HTML endpoint (one polite retry after its
+    burst-limit 202), then Bing's HTML SERP. Bing answers scripted multi-word queries for the first
+    word only, so every engine's page passes an off-topic guard (≥ 2 content words beyond the first,
+    none mentioned ⇒ error, not results). All failing ⇒ one honest error naming each engine.
   - (Corrected vendor claims: Jina search `s.jina.ai` is NOT keyless — needs a free key; only the
     reader `r.jina.ai` is keyless. Firecrawl's 1k free credits burn fast: search 2/10-results,
     scrape 1/page, +4 for JSON extraction.)

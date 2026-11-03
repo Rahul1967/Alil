@@ -136,6 +136,7 @@ export class PolicyBoundary implements ActionSink {
     let approvalDecision;
     const waitStart = Date.now();
     try {
+      const whyNot = notGrantableReason(action, fresh);
       approvalDecision = await approvals.request({
         id: `apr_${this.#nonce}_${++this.#seq}`,
         action,
@@ -143,6 +144,8 @@ export class PolicyBoundary implements ActionSink {
         presentedRisk: action.risk,
         reason,
         ...(advice ? { advice } : {}),
+        grantable: grants !== undefined && whyNot === null,
+        ...(whyNot ? { notGrantableBecause: whyNot } : {}),
       });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
@@ -208,6 +211,14 @@ export class PolicyBoundary implements ActionSink {
     if (!tool) return denied(action.id, `unknown tool "${action.tool}"`);
     return this.#deps.executor.execute(action, tool);
   }
+}
+
+/** Why a standing grant can't cover this action (null = it can). Mirrors `grantable` above. */
+function notGrantableReason(action: ActionContract, fresh: boolean): string | null {
+  if (isTainted(action)) return "this turn has read untrusted content (web, files, MCP), so each step is confirmed on its own";
+  if (action.effect === "execute" || action.risk === "high" || action.risk === "critical") return "high-risk and command actions are approved every time";
+  if (fresh) return "this rule always asks fresh";
+  return null;
 }
 
 function denied(actionId: string, summary: string): ToolResult {

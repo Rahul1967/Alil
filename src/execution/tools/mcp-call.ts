@@ -76,9 +76,15 @@ export const mcpCall: ToolImpl<McpCallArgs> = {
         provenance: { origin: "ingested", ingestedFrom: source },
       };
     }
+    // Cap what reaches the model: the result is replayed in every later model call of the turn, so
+    // one 150k-char page multiplies the turn's cost. Say plainly that it was cut and how to narrow it.
+    const cap = registry.maxResultChars?.(args.server) ?? 20_000;
+    const full = res.text.length;
+    const text = full <= cap ? res.text
+      : `${res.text.slice(0, cap)}\n\n[truncated by Alil: showing the first ${cap} of ${full} characters. For more, call again with a narrower target — e.g. crawl4ai md with f:"bm25" and a query, or a more specific URL.]`;
     return {
-      summary: `mcp.call ${args.server}/${args.name} → ok (${res.text.length} chars)`,
-      data: { isError: false, text: res.text },
+      summary: `mcp.call ${args.server}/${args.name} → ok (${full} chars${full > cap ? `, cut to ${cap}` : ""})`,
+      data: { isError: false, text, ...(full > cap ? { truncated: true, fullChars: full } : {}) },
       // External tool output is untrusted: fence it and taint follow-on actions.
       provenance: { origin: "ingested", ingestedFrom: source },
     };
