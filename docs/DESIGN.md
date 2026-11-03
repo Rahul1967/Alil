@@ -1038,6 +1038,26 @@ hash-chained ledger; security-critical slices get an adversarial test *before* t
   priors so old, low-value episodes don't crowd recall; (d) consider chunk-level summaries +
   hierarchical retrieval so long episodes surface their relevant span, not the whole transcript.
   Files-as-truth is preserved — the index stays a rebuildable projection beside the episode files.
+  *Measured 2026-10-31 (§10c): on real history the hashing vectors lower recall (FTS5 alone hit@5
+  0.93 vs hybrid 0.75), so (a) is the precondition for keeping a vector stream at all.*
+- **Always-on runtime: systemd user services (backlog, 2026-11-03).** Today the Telegram bot and the
+  UI server run as children of whatever terminal or session started them — a closed session, a
+  reboot or a crash stops them, and nothing restarts them. Run each as a systemd user unit
+  (`alil-telegram.service`, `alil-ui.service`: `WorkingDirectory` = repo, `ExecStart` = the npm
+  script, `Restart=always`, `RestartSec=10`, `After=network-online.target`, `WantedBy=default.target`)
+  with `loginctl enable-linger` so they run without a login; logs via `journalctl --user -u …`.
+  Pairs with the heartbeat invariant (§10c): a hung poller alerts, a dead process is restarted.
+  Laptop sleep still pauses it — Telegram holds updates ~24 h and they are answered on wake.
+  Switch-over is ~10 s of downtime (steps in `docs/OBSERVABILITY_CHECKLIST.md`).
+- **Observability, next layer (backlog, 2026-10-31).** Raw telemetry is now kept indefinitely
+  (`ALIL_TELEMETRY_RETAIN_DAYS=0`). Once there are weeks of data: a permanent daily rollup
+  (`metrics-daily.jsonl`) with `npm run metrics -- --trend 30d`; a dashboard page in the browser UI
+  over `src/telemetry/report.ts` (trends, slowest turns, per-turn timeline); and a read-only
+  `metrics` tool so the operator can ask "why was that slow?" in chat.
+- **Eval regression targets (from the first golden-task baseline, §10c).** `large-csv-replies`
+  (1/3: a >100k-char file — read in chunks or run a script, and always say when a read was partial)
+  and `no-made-up-file` (2/3: say plainly when a file doesn't exist). Re-run `npm run eval:tasks`
+  after each fix; aim for pass^3 = 1.0.
 
 **Explicit non-goals (still):** a public skill registry before signing + sandboxing exist; any
 `full`/unrestricted execution mode — Alil ships without one.
