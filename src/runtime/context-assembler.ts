@@ -79,7 +79,11 @@ export function initialMessages(params: {
   }
 
   const p = input.message.provenance;
-  const trusted = p.origin === "operator" || p.origin === "system";
+  // `user_channel` is the authorized operator on a chat channel (Telegram accepts only them), so
+  // their own words are not fenced — unless tainted (a forwarded message is someone else's words).
+  // `system` keeps its trust even when tainted: an event-fired reminder's text is the operator's
+  // own earlier intention; the taint only marks the turn for the policy boundary.
+  const trusted = p.origin === "operator" || p.origin === "system" || (p.origin === "user_channel" && !p.taintedBy?.length);
   const content = trusted ? input.message.text : untrustedFence(input.message.text, p.origin);
   messages.push({ role: "user", content });
 
