@@ -43,7 +43,7 @@ interface PendingApproval {
 const pendingApprovals = new Map<string, PendingApproval>();
 
 /** Park a question for the page (polled via /api/approvals); resolves on an answer or timeout ⇒ reject. */
-function askInPage(q: Omit<PendingApproval, "resolve">): Promise<ApprovalDecision> {
+function askInPage(q: Omit<PendingApproval, "resolve">, signal?: AbortSignal): Promise<ApprovalDecision> {
   return new Promise<ApprovalDecision>((resolve) => {
     let settled = false;
     const done = (d: ApprovalDecision) => {
@@ -55,6 +55,8 @@ function askInPage(q: Omit<PendingApproval, "resolve">): Promise<ApprovalDecisio
     };
     const timer = setTimeout(() => done({ approved: false, outcome: "timeout", reason: "no response in the browser (timed out)" }), APPROVAL_TIMEOUT_MS);
     pendingApprovals.set(q.id, { ...q, resolve: done });
+    // Stop pressed (here or elsewhere): the boundary has already given up on this — drop the card.
+    signal?.addEventListener("abort", () => done({ approved: false, outcome: "declined", reason: "stopped" }), { once: true });
   });
 }
 
@@ -68,7 +70,7 @@ function fullArgs(args: unknown): string {
 const approvals: ApprovalPort = {
   request(req: ApprovalRequest): Promise<ApprovalDecision> {
     const a = req.action;
-    return askInPage({ id: req.id, tool: a.tool, effect: a.effect, risk: a.risk, argsPreview: fullArgs(a.args), reason: req.reason, ...(req.advice ? { advice: req.advice } : {}), ...(req.sessionGrant ? { sessionGrant: req.sessionGrant } : {}) });
+    return askInPage({ id: req.id, tool: a.tool, effect: a.effect, risk: a.risk, argsPreview: fullArgs(a.args), reason: req.reason, ...(req.advice ? { advice: req.advice } : {}), ...(req.sessionGrant ? { sessionGrant: req.sessionGrant } : {}) }, req.signal);
   },
 };
 
@@ -88,6 +90,16 @@ const observer: BrainObserver = {
   onToolResult(e) { activeTrace.push(`  ${e.outcome === "ok" ? "✓" : e.outcome === "denied" ? "⛔" : "✗"} ${e.summary}`); },
 };
 
+// Live activity the page polls (GET /api/activity): every call allow-all approved without asking,
+// and Stop events. Allow-all is never silent.
+interface Activity { id: number; kind: "auto" | "stop"; text: string; at: string }
+const activity: Activity[] = [];
+let activitySeq = 0;
+function pushActivity(kind: Activity["kind"], text: string): void {
+  activity.push({ id: ++activitySeq, kind, text, at: new Date().toISOString() });
+  if (activity.length > 200) activity.shift();
+}
+
 // Proactive (scheduled reminders + ambient wakes) surfaced to the page via GET /api/proactive.
 interface Proactive { id: number; text: string; source: string; label: string; at: string }
 const proactive: Proactive[] = [];
@@ -96,6 +108,11 @@ const binding: ChannelBinding = {
   channel: CHANNEL,
   approvals,
   observer,
+  onAutoApproved: (e) => pushActivity("auto", `${e.tool} ${e.args}`),
+  onStopped: (by) => {
+    for (const p of [...pendingApprovals.values()]) p.resolve({ approved: false, outcome: "declined", reason: "stopped" });
+    pushActivity("stop", by === CHANNEL ? "Stopped. Allow-all is off — Alil asks again." : `Stopped from ${by}. Allow-all is off — Alil asks again.`);
+  },
   notify: async (text, meta) => {
     proactive.push({ id: ++proactiveSeq, text, source: meta.source, label: meta.label ?? "", at: new Date().toISOString() });
     if (proactive.length > 50) proactive.shift();
@@ -393,6 +410,15 @@ async function handle(req: import("node:http").IncomingMessage, res: import("nod
     } catch (e) {
       return json(500, { error: (e as Error).message });
     }
+  }
+
+  // ── Hard Stop: stops the running turn in EVERY channel, cancels prompts, ends allow-all ──────
+  if (req.method === "POST" && url.pathname === "/api/stop") {
+    return json(200, { ok: true, ...alil.hardStop() });
+  }
+  if (req.method === "GET" && url.pathname === "/api/activity") {
+    const after = Number(url.searchParams.get("after") ?? 0) || 0;
+    return json(200, { items: activity.filter((a) => a.id > after), last: activitySeq });
   }
 
   // ── Shared 30-minute "allow all" (same grant as Telegram and the terminal) ──────────────────

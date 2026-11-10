@@ -2,19 +2,21 @@ import { randomUUID } from "node:crypto";
 import type { ActionContract } from "../../core/types.ts";
 import type { Clock } from "../../runtime/types.ts";
 import { systemClock } from "../../runtime/types.ts";
-import { isTainted } from "../provenance-check.ts";
 
 /**
- * The operator's 30-minute "allow all" (operator decision 2026-11-10). One grant, shared by every
+ * The operator's 30-minute "allow all" (operator decisions 2026-11-10). One grant, shared by every
  * channel — UI, Telegram, terminal — through a common store (memory.db's kv table), so approving
- * in Telegram stops the prompts in the browser too.
+ * in Telegram stops the prompts in the browser too. Every call it approves is shown in the channel
+ * (BoundaryDeps.onAutoApproved), and the operator's Stop button ends it (reliability/stop-switch).
  *
  * It answers only questions Alil would otherwise ask: a `deny` (rule, provenance, credential hook)
- * runs before it and still denies. Even while active it does NOT cover:
- *  - a command / high-risk action in a turn that read untrusted content — the prompt-injection
- *    path (most of these are already hard-denied by provenance; this is the backstop);
- *  - a critical action (Alil's own policy, ledger and secrets files);
- *  - a `fresh` rule (a lens or the uploaded-file exception: "always ask anew").
+ * runs before it and still denies. Even while active it does NOT cover (sessionGrantExclusion):
+ *  - high-risk actions and commands (`execute`);
+ *  - critical actions — Alil's own source, config, ledger and memory (policy/self-protect.ts);
+ *  - anything that can't be undone: editing, overwriting or deleting an existing file, forgetting,
+ *    sending (tool `reversible: false`; writing a NEW file is reversible — fs.write refines);
+ *  - `fresh` rules — anything that costs money is marked so in policy.yaml, as are lenses and the
+ *    uploaded-file exception.
  *
  * Fails closed: a missing, unparsable or implausible stored grant is no grant. Not persisted past
  * its expiry; a restart keeps it only while it is still within its 30 minutes.
@@ -110,11 +112,10 @@ export class SessionGrant {
 
 /** Why the session grant can't cover this action (null = it can). */
 export function sessionGrantExclusion(action: ActionContract, fresh: boolean): string | null {
-  if (action.risk === "critical") return "critical actions (Alil's own policy, ledger, secrets) are always asked";
-  if (isTainted(action) && (action.effect === "execute" || action.risk === "high")) {
-    return "this turn read untrusted content (web, files, MCP), so commands and high-risk steps are always asked";
-  }
-  if (fresh) return "this rule always asks fresh";
+  if (action.risk === "critical") return "it changes Alil's own files (source, config, ledger, memory) — always asked";
+  if (action.risk === "high" || action.effect === "execute") return "high-risk steps and commands are always asked";
+  if (!action.reversible) return "it can't be undone (editing or deleting an existing file, forgetting, sending) — always asked";
+  if (fresh) return "this kind of step is always asked fresh (e.g. anything that costs money)";
   return null;
 }
 

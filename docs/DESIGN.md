@@ -151,27 +151,55 @@ not, why (`notGrantableBecause`): a tainted, high-risk, execute or `fresh` actio
 time. The per-tool `GrantStore` stays in the boundary but no channel offers it any more; the
 session grant below replaced it as the one way to stop repeated prompts.
 
-### Session grant — "allow all for 30 minutes" (operator decision 2026-11-10)
+### Session grant — "allow all for 30 minutes" (operator decisions 2026-11-10)
 
-Research turns produced 16+ prompts per turn (every step after a web read is asked), and the
-per-tool grant could not cover tainted actions, so it never helped. The operator chose one shared,
-time-boxed grant instead (`src/policy/approval/session-grant.ts`):
+Research turns produced 16+ prompts per turn, and the per-tool grant could not cover tainted
+actions, so it never helped. The operator chose one shared, time-boxed grant
+(`src/policy/approval/session-grant.ts`):
 
 - **One grant, every channel.** Stored in memory.db's `kv` table (`grant:session`), read fresh on
   every check, so a grant started in Telegram stops prompts in the browser and the terminal too.
   Started by "Approve + allow all 30 min" on any prompt, the 🔒/🔓 pill in the UI header, or
-  `/grant`; ended by `/revoke`, the pill, or expiry. Starting again extends it to a full 30 min.
+  `/grant`; ended by `/revoke`, the pill, Stop, or expiry. Starting again extends it to 30 min.
+- **Shown, never silent.** Every call it approves is reported to the channel
+  (`BoundaryDeps.onAutoApproved` → `ChannelBinding.onAutoApproved`): a live "🔓 auto-approved" line
+  in the browser, one edited Telegram message per turn with a ⏹ Stop button, a line in the terminal.
 - **It only answers questions.** Every `deny` (rules, provenance, credential hook, scheduling from a
   tainted turn) runs first and still denies.
-- **Still asked while active:** a command / high-risk action in a turn that read untrusted content
-  (the prompt-injection path; provenance already hard-denies most of these — this is the backstop),
-  any `critical` action (Alil's own policy, ledger, secrets), and `fresh` rules (lenses, the
-  uploaded-file exception). The prompt says so: `ApprovalRequest.sessionGrant.{coversThis,because}`.
-- **Visible and audited.** Ledger records `grant.session` start/revoke (who, which channel, expiry)
-  and every covered action as `resolution: grant-covered, sessionGrant: <id>`. Telegram announces a
-  grant started or ended from another channel; the UI pill shows the countdown.
+- **Still asked while active** (`sessionGrantExclusion`): high-risk steps and commands; critical
+  steps (Alil's own files, below); anything that can't be undone — editing, overwriting or deleting
+  an existing file, forgetting, sending (tool `reversible: false`; `fs.write` of a NEW file refines
+  to reversible); `fresh` rules — anything that costs money is marked so in `policy.yaml` (broker,
+  payment MCP servers), as are lenses and the uploaded-file exception. Taint alone does not stop
+  the grant: by the operator's choice, searches, crawls and new notes after a web read are covered.
+  Known trade-off: a page read this turn could steer a covered network call (e.g. carry text out in a
+  URL); every such call is shown, and Stop ends it.
+- **Audited.** Ledger records `grant.session` start/revoke and each covered action as
+  `resolution: grant-covered, sessionGrant: <id>`.
 - **Fails closed.** An unreadable row, an expiry longer than 30 min after its start, or a start in
   the future is no grant. Without memory.db the grant is per-process.
+
+### Hard Stop (operator decision 2026-11-10)
+
+One button stops what Alil is doing, from any channel (`src/reliability/stop-switch.ts`): ⏹ in the
+browser header (`POST /api/stop`), the ⏹ Stop button or `/stop` in Telegram, Ctrl-C during a turn
+or `/stop` in the terminal. It aborts the running turn and every turn queued behind it (each turn
+captures the switch's signal when enqueued; a message sent after the stop runs normally), resolves
+pending approvals as not run (channels drop their prompts via `ApprovalRequest.signal`), cuts off a
+running tool (the executor stops waiting; the shell runs commands in their own process group and
+kills the whole group), and ends allow-all. Other processes see the stop through memory.db's `kv`
+(`stop:requested`) within about a second; a stop recorded before a process started is ignored. The
+turn's signal travels in the turn context (`TurnContext.signal`), so no tool signature changed.
+Ledger: `hardstop` with the channel and what was running.
+
+### Self-protection of Alil's own files
+
+With the jail at the operator's home folder, Alil's source, config, ledger and memory database sit
+inside it. A write to any of them (`src/policy/self-protect.ts`: repo `src`, `config`, `scripts`,
+`ui`, `test`, `evals`, `.git`, package files; state `logs`, `.alil`, `memory.db*`, `SOUL.md`,
+`LENSES`) is raised to `critical` in the boundary — always asked, never grant-covered, denied
+outright after untrusted content. It is checked on the resolved real path, so `../`, absolute paths
+and symlinks inside the jail can't route around it. Reads are not restricted by it.
 
 ### Approval binding (TOCTOU defense)
 

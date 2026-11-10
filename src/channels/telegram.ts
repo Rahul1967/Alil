@@ -220,8 +220,9 @@ export class TelegramClient {
   }
 
   /** Replace a message's text (used to show an approval's outcome and clear its buttons). */
-  editMessageText(chatId: number, messageId: number, text: string): Promise<unknown> {
-    return this.call("editMessageText", { chat_id: chatId, message_id: messageId, text, reply_markup: { inline_keyboard: [] } });
+  /** Replace a message's text. Its buttons are removed unless `replyMarkup` gives new ones. */
+  editMessageText(chatId: number, messageId: number, text: string, opts?: { replyMarkup?: InlineKeyboard }): Promise<unknown> {
+    return this.call("editMessageText", { chat_id: chatId, message_id: messageId, text, reply_markup: opts?.replyMarkup ?? { inline_keyboard: [] } });
   }
 
   /** Acknowledge a button press (stops its spinner; optional toast). */

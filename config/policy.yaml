@@ -32,6 +32,19 @@ rules:
     match: { effect: write, pathGlob: "**/SOUL.md" }
     raiseRisk: critical
     note: "the persona shapes every turn's system prompt — fresh approval, never from tainted input"
+  # Anything that costs money is asked fresh every time — never covered by the 30-minute allow-all
+  # (`fresh`) — and is high-risk, so it is denied outright after reading untrusted content. Add a
+  # line here for each money-moving MCP server (broker, payments, bookings) before enabling it.
+  - kind: ask
+    match: { tool: mcp.call, args: { server: "kite*" } }
+    raiseRisk: high
+    fresh: true
+    note: "money: broker/trading actions are always asked fresh"
+  - kind: ask
+    match: { tool: mcp.call, args: { server: "*pay*" } }
+    raiseRisk: high
+    fresh: true
+    note: "money: payment actions are always asked fresh"
   - kind: ask
     match: { effect: write }
     note: "confirm before writing/persisting (files, memory, reminders, world state)"

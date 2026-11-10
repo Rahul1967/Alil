@@ -8,6 +8,9 @@ import { PromptAssembler, FilePersonaSource } from "../prompts/index.ts";
 import type { KnowledgeSource } from "../prompts/types.ts";
 import { PolicyBoundary, YamlRuleSource, LayeredRuleSource, credentialBlock, GrantStore, SessionGrant, kvSessionGrantStore } from "../policy/index.ts";
 import type { SessionGrantState } from "../policy/index.ts";
+import { selfProtection } from "../policy/self-protect.ts";
+import { StopSwitch, kvStopStore } from "../reliability/stop-switch.ts";
+import { fileURLToPath } from "node:url";
 import type { ApprovalPort } from "../policy/index.ts";
 import { ToolRegistry, Executor, Sandbox, ReadTracker, RegistryToolCatalog, DEFAULT_TOOLS } from "../execution/index.ts";
 import { dossierMigratePreferences } from "../execution/tools/dossier-migrate-prefs.ts";
@@ -65,6 +68,21 @@ export interface ChannelBinding {
   sendFile?: (path: string, caption?: string) => Promise<{ ok: boolean; detail?: string }>;
   /** Per-turn trace, if the channel shows one. */
   observer?: BrainObserver;
+  /** Allow-all is never silent: called for every call the session grant approved without asking,
+   * in the process that runs the turn. The channel shows it (with its Stop button). */
+  onAutoApproved?: (e: AutoApproved) => void;
+  /** The operator pressed Stop (here or in another channel): the channel can drop pending prompts
+   * and tell the user. `by` is the channel the stop came from. */
+  onStopped?: (by: string) => void;
+}
+
+/** One call the 30-minute allow-all approved without asking. */
+export interface AutoApproved {
+  tool: string;
+  /** A short, single-line preview of the arguments. */
+  args: string;
+  grantId: string;
+  turnId?: string;
 }
 
 export interface AlilConfig {
@@ -163,6 +181,8 @@ export class Alil {
   readonly #telemetry: Telemetry;
   readonly #heartbeats: Heartbeats;
   readonly #sessionGrant: SessionGrant;
+  readonly #stop: StopSwitch;
+  #stopPoll: ReturnType<typeof setInterval> | null = null;
   #monitor: InvariantMonitor | null = null;
   #sweepTimer: ReturnType<typeof setInterval> | null = null;
   #sweeping = false;
@@ -193,6 +213,7 @@ export class Alil {
     this.#telemetry = built.telemetry;
     this.#heartbeats = built.heartbeats;
     this.#sessionGrant = built.sessionGrant;
+    this.#stop = built.stop;
     this.#recoverInterruptedTurn();
   }
 
@@ -298,9 +319,11 @@ export class Alil {
   async runTurn(text: string, provenance: Provenance, opts: RunTurnOptions = {}): Promise<BrainTurn> {
     // One id for the whole turn: every telemetry event, ledger record and timeline line it writes
     // carries it, so a turn can be followed across all three. Never part of an approval binding.
+    // Captured at enqueue: a Stop pressed while this turn waits in the queue stops it too.
+    const stopSignal = this.#stop.signal();
     const ctx: TurnContext = { turnId: newTurnId(), channel: this.channel, ...(opts.label ? { label: opts.label } : {}) };
     const enqueuedAt = Date.now();
-    return withTurn(ctx, () => this.#runTurn(ctx, enqueuedAt, text, provenance, opts));
+    return withTurn(ctx, () => this.#runTurn(ctx, enqueuedAt, text, provenance, { ...opts, signal: anySignal(stopSignal, opts.signal)! }));
   }
 
   async #runTurn(ctx: TurnContext, enqueuedAt: number, text: string, provenance: Provenance, opts: RunTurnOptions): Promise<BrainTurn> {
@@ -347,6 +370,7 @@ export class Alil {
       // is what lets a restart detect a turn that was cut off (#recoverInterruptedTurn).
       this.#memory?.timeline.append({ at, channel: this.channel, provenance, episodeId, role: "user", text, turnId: ctx.turnId, ...lensField, ...(sent.length > 0 ? { attachments: sent } : {}) });
       const signal = anySignal(queueSignal, opts.signal);
+      if (signal) ctx.signal = signal; // the boundary, executor and tools read it (Hard Stop)
       const modelId = this.#modelFor(lens);
       let turn: BrainTurn;
       try {
@@ -477,8 +501,15 @@ export class Alil {
     this.#scheduler?.start();
     this.#startEpisodeSweep();
     this.#startMonitor();
+    // A Stop pressed in another process reaches this one within about a second.
+    this.#stopPoll ??= setInterval(() => {
+      if (this.#stop.poll()) this.#onStopped("another channel");
+    }, 1_000);
+    this.#stopPoll.unref?.();
   }
   stop(): void {
+    if (this.#stopPoll) clearInterval(this.#stopPoll);
+    this.#stopPoll = null;
     this.#scheduler?.stop();
     this.#eventBus.stop();
     if (this.#sweepTimer) clearInterval(this.#sweepTimer);
@@ -515,6 +546,23 @@ export class Alil {
       this.#audit.append("grant.session", { event: "revoke", id: g.id, by: this.channel, startedBy: g.by });
     }
     return g;
+  }
+
+  /**
+   * Hard Stop: immediately stop what Alil is doing, in every channel — the running turn and any
+   * queued behind it, a pending approval, a running tool (shell: its whole process group) — and end
+   * allow-all. A message sent after the stop runs normally. Recorded in the audit ledger.
+   */
+  hardStop(): { grantEnded: boolean } {
+    const rec = this.#stop.stop(this.channel);
+    const g = this.revokeSessionGrant();
+    this.#audit.append("hardstop", { by: this.channel, stoppedAt: new Date(rec.at).toISOString(), busy: this.#queue.busy, queued: this.#queue.depth, grantEnded: g !== null });
+    this.#onStopped(this.channel);
+    return { grantEnded: g !== null };
+  }
+
+  #onStopped(by: string): void {
+    try { this.#binding.onStopped?.(by); } catch { /* display only */ }
   }
 
   /** Record that a long-running loop owned by the channel (e.g. the Telegram poller) is alive. */
@@ -647,6 +695,7 @@ interface BuiltCore {
   telemetry: Telemetry;
   heartbeats: Heartbeats;
   sessionGrant: SessionGrant;
+  stop: StopSwitch;
 }
 
 /**
@@ -756,6 +805,7 @@ export function createAlil(config: AlilConfig, binding: ChannelBinding): Alil {
   const heartbeats = newHeartbeats(binding.channel, memory ? kvHeartbeatStore(memory.db) : undefined);
   // Shared across processes through memory.db; without memory it is this process's alone.
   const sessionGrant = new SessionGrant({ channel: binding.channel, ...(memory ? { store: kvSessionGrantStore(memory.db) } : {}) });
+  const stop = new StopSwitch(memory ? { store: kvStopStore(memory.db) } : {});
 
   // On-demand MCP layer: load server configs (if any) and build a lazily-connecting registry. The
   // mcp.* meta-tools are always advertised (3 stable, cheap entries), but individual MCP tool
@@ -792,6 +842,12 @@ export function createAlil(config: AlilConfig, binding: ChannelBinding): Alil {
     approvals: binding.approvals,
     grants: new GrantStore(),
     sessionGrant,
+    // Allow-all is shown, never silent.
+    onAutoApproved: ({ action, grantId }) => binding.onAutoApproved?.({
+      tool: action.tool, args: argsPreview(action.args), grantId, ...(currentTurn()?.turnId ? { turnId: currentTurn()!.turnId } : {}),
+    }),
+    // Alil's own source/config/ledger/memory: critical to write, however the path is spelled.
+    protectedPath: selfProtection({ sandboxRoot, repoRoot: REPO_ROOT, stateDir }),
     workspaceRoot: sandboxRoot,
     audit: auditSink,
     lensId: () => lenses.activeId(),
@@ -867,7 +923,7 @@ export function createAlil(config: AlilConfig, binding: ChannelBinding): Alil {
     },
   });
 
-  alil = new Alil(config, binding, { brain, actions: boundary, planService, ledger: audit, auditSink, logger, memory, episodes, world, dossier, ingestion, scheduler, eventBus, mcp: mcpRegistry, lenses, registry, telemetry, heartbeats, sessionGrant });
+  alil = new Alil(config, binding, { brain, actions: boundary, planService, ledger: audit, auditSink, logger, memory, episodes, world, dossier, ingestion, scheduler, eventBus, mcp: mcpRegistry, lenses, registry, telemetry, heartbeats, sessionGrant, stop });
   return alil;
 }
 
@@ -977,17 +1033,22 @@ async function lensContextBlocks(mem: MemorySystem | null, lenses: LensService, 
     : [];
 }
 
+/** The repository root (this file is src/app/core.ts). */
+const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
+
+/** One line, at most 160 chars, for showing an auto-approved call. */
+function argsPreview(args: Record<string, unknown>): string {
+  const s = JSON.stringify(args);
+  return s.length > 160 ? `${s.slice(0, 159)}…` : s;
+}
+
 /** An AbortSignal that fires when either input signal aborts (for merging queue + caller cancel). */
 function anySignal(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined {
   const inputs = [a, b].filter((s): s is AbortSignal => !!s);
   if (inputs.length === 0) return undefined;
   if (inputs.length === 1) return inputs[0];
-  const c = new AbortController();
-  for (const s of inputs) {
-    if (s.aborted) { c.abort(); break; }
-    s.addEventListener("abort", () => c.abort(), { once: true });
-  }
-  return c.signal;
+  // AbortSignal.any holds its sources weakly: the long-lived Stop signal gains no listener per turn.
+  return AbortSignal.any(inputs);
 }
 
 /**

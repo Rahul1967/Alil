@@ -34,8 +34,10 @@ const approvals: ApprovalPort = {
       // Same three answers as the browser and Telegram. [a] starts the shared 30-minute allow-all.
       const sg = req.sessionGrant;
       if (sg?.offered && !sg.coversThis && sg.because) console.log(`    (still asked under allow-all: ${sg.because})`);
-      ans = (await rl.question(sg?.offered ? "    [y] approve  [a] approve + allow all 30 min  [n] reject › " : "    [y] approve  [n] reject › ")).trim().toLowerCase();
+      const q = sg?.offered ? "    [y] approve  [a] approve + allow all 30 min  [n] reject › " : "    [y] approve  [n] reject › ";
+      ans = (await rl.question(q, req.signal ? { signal: req.signal } : {})).trim().toLowerCase();
     } catch {
+      if (req.signal?.aborted) { console.log("\n    ⏹ stopped — not run"); return { approved: false, outcome: "declined", reason: "stopped" }; }
       return { approved: false, outcome: "unreachable", reason: "no input" };
     }
     if (ans === "y") return { approved: true };
@@ -70,6 +72,8 @@ const binding: ChannelBinding = {
   approvals,
   // In debug mode the richer debug trace replaces this display observer, so we don't print twice.
   ...(debug ? {} : { observer }),
+  onAutoApproved: (e) => console.log(`  🔓 auto-approved (allow-all): ${e.tool} ${e.args}`),
+  onStopped: (by) => { if (by !== "terminal") stdout.write(`\n  ⏹ stopped from ${by} — allow-all is off\n`); },
   notify: async (text, meta) => {
     const tag = meta.source === "scheduled" ? `⏰ ${meta.label ?? ""}` : meta.source === "alert" ? "[Alil health]" : `🔔 (ambient · ${meta.label ?? ""})`;
     stdout.write(`\n${tag} › ${text}\n\nyou › `);
@@ -83,7 +87,9 @@ console.log(`Alil terminal channel · model: ${modelId} · memory: ${alil.memory
 // ── REPL loop ───────────────────────────────────────────────────────────────
 let current: AbortController | null = null;
 process.on("SIGINT", () => {
-  if (current) { current.abort(); current = null; console.log("\n  (cancelled)\n"); }
+  // Ctrl-C during a turn is the Hard Stop: this turn, any other channel's turn, pending approvals and
+  // running commands all stop, and allow-all ends.
+  if (current) { current.abort(); current = null; const { grantEnded } = alil.hardStop(); console.log(`\n  ⏹ stopped everywhere${grantEnded ? " · allow-all ended" : ""}\n`); }
   else { console.log("\nbye"); alil.stop(); process.exit(0); }
 });
 
@@ -120,7 +126,12 @@ for (;;) {
   if (text === "/exit" || text === "/quit") break;
   if (text === "/grant") {
     const g = alil.startSessionGrant();
-    console.log(`  🔓 allowing all until ${new Date(g.expiresAt).toLocaleTimeString()} (30 min), in every channel. Still asked: commands after reading web content, edits to Alil's own policy/ledger. /revoke to end.`);
+    console.log(`  🔓 allowing all until ${new Date(g.expiresAt).toLocaleTimeString()} (30 min), in every channel; each auto-approved call is shown. Still asked: high-risk steps and commands, anything that can't be undone, anything that costs money, Alil's own files. Ctrl-C during a turn or /stop halts everything; /revoke just ends allow-all.`);
+    continue;
+  }
+  if (text === "/stop") {
+    const { grantEnded } = alil.hardStop();
+    console.log(`  ⏹ stopped everywhere${grantEnded ? " · allow-all ended" : ""}`);
     continue;
   }
   if (text === "/revoke") {

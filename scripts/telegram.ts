@@ -10,7 +10,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { createAlil, debugEnabled, handleLensCommand } from "../src/app/index.ts";
-import type { ChannelBinding } from "../src/app/index.ts";
+import type { ChannelBinding, AutoApproved } from "../src/app/index.ts";
 import type { ApprovalPort, ApprovalRequest, ApprovalDecision } from "../src/policy/index.ts";
 import { TelegramClient, isForwarded, runTelegramLoop } from "../src/channels/telegram.ts";
 import type { TelegramMessage, TelegramCallbackQuery } from "../src/channels/telegram.ts";
@@ -46,7 +46,7 @@ const APPROVAL_TIMEOUT_MS = 5 * 60_000;
 
 /** Ask the operator an Approve/Reject question with inline buttons; resolves when they tap (or on timeout ⇒ reject).
  * With `allowAll`, a second row offers "Approve + allow all 30 min" (the shared session grant). */
-async function askOperator(text: string, opts: { allowAll?: boolean } = {}): Promise<ApprovalDecision> {
+async function askOperator(text: string, opts: { allowAll?: boolean; signal?: AbortSignal } = {}): Promise<ApprovalDecision> {
   const tok = `${PROC}${approvalSeq++}`;
   const rows = [[{ text: "✅ Approve", callback_data: `a:${tok}` }, { text: "❌ Reject", callback_data: `r:${tok}` }]];
   if (opts.allowAll) rows.push([{ text: "🔓 Approve + allow all 30 min", callback_data: `g:${tok}` }]);
@@ -64,6 +64,14 @@ async function askOperator(text: string, opts: { allowAll?: boolean } = {}): Pro
         resolve({ approved: false, outcome: "timeout", reason: "approval timed out" });
       }
     }, APPROVAL_TIMEOUT_MS);
+    // Stop pressed while this waits: the boundary already gave up — mark the prompt, drop the buttons.
+    opts.signal?.addEventListener("abort", () => {
+      if (pendingApprovals.delete(tok)) {
+        clearTimeout(timer);
+        void client.editMessageText(allowedUserId, prompt.message_id, `${text}\n\n⏹ stopped — not run`);
+        resolve({ approved: false, outcome: "declined", reason: "stopped" });
+      }
+    }, { once: true });
     pendingApprovals.set(tok, (decision) => {
       clearTimeout(timer);
       void client.editMessageText(allowedUserId, prompt.message_id, `${text}\n\n${decision.approved ? (decision.sessionGrant ? "✅ approved · 🔓 allowing all for 30 min" : "✅ approved") : "❌ rejected"}`);
@@ -77,7 +85,7 @@ const approvals: ApprovalPort = {
     const a = req.action;
     const sg = req.sessionGrant;
     const still = sg?.offered && !sg.coversThis && sg.because ? `\n\n(Steps like this are still asked under allow-all: ${sg.because}.)` : "";
-    return askOperator(`⚠️ Approval needed\n\n${a.tool}  (${a.effect}/${a.risk})\nargs: ${JSON.stringify(a.args).slice(0, 300)}\n\n${req.reason}${req.advice ? `\n\n💡 ${req.advice}` : ""}${still}`, { allowAll: sg?.offered === true });
+    return askOperator(`⚠️ Approval needed\n\n${a.tool}  (${a.effect}/${a.risk})\nargs: ${JSON.stringify(a.args).slice(0, 300)}\n\n${req.reason}${req.advice ? `\n\n💡 ${req.advice}` : ""}${still}`, { allowAll: sg?.offered === true, ...(req.signal ? { signal: req.signal } : {}) });
   },
 };
 
@@ -88,6 +96,11 @@ async function approvePlanViaTelegram(goal: string, nodes: PlanNode[]): Promise<
 }
 
 async function onCallback(cbq: TelegramCallbackQuery): Promise<void> {
+  if (cbq.data === "stop") {
+    const { grantEnded } = alil.hardStop();
+    await client.answerCallbackQuery(cbq.id, grantEnded ? "Stopped ⏹ · allow-all ended" : "Stopped ⏹");
+    return;
+  }
   const [kind, tok] = (cbq.data ?? "").split(":");
   const resolver = tok ? pendingApprovals.get(tok) : undefined;
   if (resolver && tok) {
@@ -104,9 +117,32 @@ async function onCallback(cbq: TelegramCallbackQuery): Promise<void> {
 }
 
 // ── The core, bound to this channel ─────────────────────────────────────────────
+const STOP_BUTTON = { inline_keyboard: [[{ text: "⏹ Stop", callback_data: "stop" }]] };
+
+// Allow-all is never silent: one "auto-approved" message per turn, edited as calls run, with a
+// Stop button. A new turn starts a new message.
+const autoFeed: { turnId?: string; messageId?: number; lines: string[]; sending?: Promise<void> } = { lines: [] };
+function showAutoApproved(e: AutoApproved): void {
+  if (e.turnId !== autoFeed.turnId) { autoFeed.turnId = e.turnId; autoFeed.messageId = undefined; autoFeed.lines = []; }
+  autoFeed.lines.push(`• ${e.tool} ${e.args.length > 90 ? e.args.slice(0, 89) + "…" : e.args}`);
+  const text = `🔓 Allow-all — auto-approved (${autoFeed.lines.length}):\n${autoFeed.lines.slice(-12).join("\n")}`;
+  const prev = autoFeed.sending ?? Promise.resolve();
+  autoFeed.sending = prev.then(async () => {
+    try {
+      if (autoFeed.messageId === undefined) autoFeed.messageId = (await client.sendMessage(allowedUserId, text, { replyMarkup: STOP_BUTTON })).message_id;
+      else await client.editMessageText(allowedUserId, autoFeed.messageId, text, { replyMarkup: STOP_BUTTON });
+    } catch { /* display only */ }
+  });
+}
+
 const binding: ChannelBinding = {
   channel: CHANNEL,
   approvals,
+  onAutoApproved: showAutoApproved,
+  onStopped: (by) => {
+    seenGrant = null; // the grant ended with the stop; don't also announce "revoked"
+    void client.sendMessage(allowedUserId, by === CHANNEL ? "⏹ Stopped. Allow-all is off — Alil asks for approval again." : `⏹ Stopped from ${by}. Allow-all is off — Alil asks for approval again.`).catch(() => {});
+  },
   notify: async (text, meta) => {
     if (meta.source === "alert") return void (await client.sendMessage(allowedUserId, `[Alil health] ${text}`));
     const tag = meta.source === "scheduled" ? `⏰ ${meta.label ?? ""}` : `🔔 (${meta.label ?? ""})`;
@@ -175,7 +211,11 @@ async function onMessage(msg: TelegramMessage): Promise<void> {
   if (/^\/grant(@\w+)?$/.test(text)) {
     const g = alil.startSessionGrant();
     seenGrant = g;
-    await client.sendMessage(msg.chat.id, `🔓 Allowing all until ${hhmm(g.expiresAt)} (30 min), in every channel.\nStill asked: commands after reading web content, and edits to Alil's own policy/ledger. Hard denies still deny.\n/revoke to end it now.`);
+    await client.sendMessage(msg.chat.id, `🔓 Allowing all until ${hhmm(g.expiresAt)} (30 min), in every channel. Each auto-approved call is shown.\nStill asked: high-risk steps and commands, anything that can't be undone (editing or deleting a file, forgetting, sending), anything that costs money, and Alil's own files.\n/stop halts everything now · /revoke just ends allow-all.`, { replyMarkup: STOP_BUTTON });
+    return;
+  }
+  if (/^\/stop(@\w+)?$/.test(text)) {
+    alil.hardStop(); // onStopped sends the confirmation
     return;
   }
   if (/^\/revoke(@\w+)?$/.test(text)) {

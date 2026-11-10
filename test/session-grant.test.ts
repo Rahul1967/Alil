@@ -1,8 +1,9 @@
 /**
- * The 30-minute "allow all" session grant (operator decision 2026-11-10): one grant, shared by every
- * channel through memory.db, auto-approves what Alil would otherwise ask — EXCEPT the prompt-injection
- * path (a command / high-risk action in a turn that read untrusted content), critical actions, and
- * `fresh` rules. Hard denies still deny. Adversarial cases first.
+ * The 30-minute "allow all" session grant (operator decisions 2026-11-10): one grant, shared by every
+ * channel through memory.db, auto-approves (and shows) what Alil would otherwise ask — EXCEPT
+ * high-risk / command steps, critical actions (Alil's own files), anything that can't be undone
+ * (editing, overwriting or deleting an existing file, forgetting, sending), and `fresh` rules
+ * (e.g. anything that costs money). Hard denies still deny. Adversarial cases first.
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -60,12 +61,31 @@ test("a shell command in a turn that read web content is never auto-run under a 
   assert.ok(!s.audit.some((a) => a.fields["resolution"] === "grant-covered"));
 });
 
-test("backstop: a tainted command / high-risk action is excluded even if it ever reaches `ask`", () => {
-  const base = { id: "x", tool: "t", args: {}, reversible: false, classified: true, provenance: tainted.provenance } as const;
-  assert.match(sessionGrantExclusion({ ...base, effect: "execute", risk: "medium" }, false) ?? "", /untrusted/);
-  assert.match(sessionGrantExclusion({ ...base, effect: "write", risk: "high" }, false) ?? "", /untrusted/);
-  assert.equal(sessionGrantExclusion({ ...base, effect: "write", risk: "medium" }, false), null);
-  assert.match(sessionGrantExclusion({ ...base, effect: "write", risk: "medium", provenance: { origin: "model" } }, true) ?? "", /fresh/);
+test("exclusions: high-risk, commands, irreversible and fresh are never covered; reversible steps are", () => {
+  const base = { id: "x", tool: "t", args: {}, reversible: true, classified: true, provenance: tainted.provenance } as const;
+  assert.match(sessionGrantExclusion({ ...base, effect: "execute", risk: "medium" }, false) ?? "", /high-risk|command/);
+  assert.match(sessionGrantExclusion({ ...base, effect: "write", risk: "high" }, false) ?? "", /high-risk/);
+  assert.match(sessionGrantExclusion({ ...base, effect: "write", risk: "medium", reversible: false }, false) ?? "", /undone/);
+  assert.match(sessionGrantExclusion({ ...base, effect: "network", risk: "low" }, true) ?? "", /fresh|money/);
+  assert.equal(sessionGrantExclusion({ ...base, effect: "network", risk: "low" }, false), null, "a tainted search/crawl is covered");
+});
+
+test("overwriting an existing file is asked under a session grant (can't be undone)", async () => {
+  const s = await setup();
+  s.session.start();
+  const r1 = await s.submit({ args: { path: "keep.md", content: "v1" } });
+  assert.equal(r1.outcome, "ok", "a new file is covered");
+  await s.submit({ args: { path: "keep.md", content: "v2" } });
+  assert.equal(s.asked.length, 1, "the overwrite is asked");
+  assert.match(s.asked[0]!.sessionGrant?.because ?? "", /undone/);
+});
+
+test("fs.edit and deletes/forgets are asked under a session grant", async () => {
+  const s = await setup();
+  s.session.start();
+  await s.submit({ tool: "fs.edit", args: { path: "x.md", old_string: "a", new_string: "b" } });
+  await s.submit({ tool: "memory.forget", args: { key: "m1" }, effect: "write" });
+  assert.equal(s.asked.length, 2);
 });
 
 test("a critical action is still asked under a session grant", async () => {
@@ -140,11 +160,26 @@ test("a write after reading web content is covered — no prompt, recorded as gr
   assert.equal(rec?.fields["sessionGrant"], g.id);
 });
 
-test("a command in a clean turn is covered", async () => {
+test("a command is asked under a session grant, even in a clean turn", async () => {
   const s = await setup();
   s.session.start();
   await s.submit({ ...shell, args: { command: "true" } });
-  assert.equal(s.asked.length, 0);
+  assert.equal(s.asked.length, 1);
+});
+
+test("each auto-approved call is reported to the channel (shown, not silent)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "alil-sg-shown-"));
+  const shown: Array<{ tool: string; grantId: string }> = [];
+  const session = new SessionGrant({ channel: "ui" });
+  const boundary = new PolicyBoundary({
+    rules: new StaticRuleSource({ mode: "default", rules: BASE }), tools: new ToolRegistry(DEFAULT_TOOLS), hooks: [],
+    executor: new Executor({ sandbox: new Sandbox(dir) }), sessionGrant: session, workspaceRoot: dir,
+    approvals: { async request() { return { approved: false, outcome: "declined" }; } },
+    onAutoApproved: (e) => shown.push({ tool: e.action.tool, grantId: e.grantId }),
+  });
+  const g = session.start();
+  await boundary.submit({ action: { id: "a1", tool: "fs.write", args: { path: "n.md", content: "y" }, effect: "write", reversible: true, risk: "medium", classified: true, provenance: { origin: "model" } } });
+  assert.deepEqual(shown, [{ tool: "fs.write", grantId: g.id }]);
 });
 
 test("'approve + 30 min' approves this action and covers the next ones in every channel", async () => {

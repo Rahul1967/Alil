@@ -13,6 +13,10 @@ export interface TurnContext {
   episodeId?: string;
   label?: string;
   lens?: string;
+  /** Aborts when the turn is cancelled or the operator presses Stop. Tools, the boundary and the
+   * executor read it from here, so a stop reaches a running tool without threading it through
+   * every call. Never serialized into telemetry. */
+  signal?: AbortSignal;
 }
 
 const storage = new AsyncLocalStorage<TurnContext>();

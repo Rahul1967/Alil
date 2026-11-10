@@ -67,12 +67,14 @@ export class AuditLedger {
     return this.#withLock(() => {
       const last = lastLine(this.#path);
       const lastSeq = last ? (parseSeq(last) ?? maxSeq(this.#path)) : 0;
+      // The ledger's own fields come LAST: a caller's `seq`/`at`/`evt`/`prevHash` can never
+      // overwrite them (and so can never break the chain or back-date a record).
       const record: AuditEvent = {
+        ...fields,
         seq: lastSeq + 1,
         at: new Date().toISOString(),
         evt,
         prevHash: last ? hashLine(last) : GENESIS,
-        ...fields,
       };
       this.#write(record);
       return record;
