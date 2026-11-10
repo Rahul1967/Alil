@@ -44,10 +44,13 @@ let approvalSeq = 0;
 const PROC = randomUUID().slice(0, 6); // per-process prefix so stale buttons can't match a live approval
 const APPROVAL_TIMEOUT_MS = 5 * 60_000;
 
-/** Ask the operator an Approve/Reject question with inline buttons; resolves when they tap (or on timeout ⇒ reject). */
-async function askOperator(text: string): Promise<ApprovalDecision> {
+/** Ask the operator an Approve/Reject question with inline buttons; resolves when they tap (or on timeout ⇒ reject).
+ * With `allowAll`, a second row offers "Approve + allow all 30 min" (the shared session grant). */
+async function askOperator(text: string, opts: { allowAll?: boolean } = {}): Promise<ApprovalDecision> {
   const tok = `${PROC}${approvalSeq++}`;
-  const replyMarkup = { inline_keyboard: [[{ text: "✅ Approve", callback_data: `a:${tok}` }, { text: "❌ Reject", callback_data: `r:${tok}` }]] };
+  const rows = [[{ text: "✅ Approve", callback_data: `a:${tok}` }, { text: "❌ Reject", callback_data: `r:${tok}` }]];
+  if (opts.allowAll) rows.push([{ text: "🔓 Approve + allow all 30 min", callback_data: `g:${tok}` }]);
+  const replyMarkup = { inline_keyboard: rows };
   let prompt: TelegramMessage;
   try {
     prompt = await client.sendMessage(allowedUserId, text, { replyMarkup });
@@ -63,7 +66,7 @@ async function askOperator(text: string): Promise<ApprovalDecision> {
     }, APPROVAL_TIMEOUT_MS);
     pendingApprovals.set(tok, (decision) => {
       clearTimeout(timer);
-      void client.editMessageText(allowedUserId, prompt.message_id, `${text}\n\n${decision.approved ? "✅ approved" : "❌ rejected"}`);
+      void client.editMessageText(allowedUserId, prompt.message_id, `${text}\n\n${decision.approved ? (decision.sessionGrant ? "✅ approved · 🔓 allowing all for 30 min" : "✅ approved") : "❌ rejected"}`);
       resolve(decision);
     });
   });
@@ -72,7 +75,9 @@ async function askOperator(text: string): Promise<ApprovalDecision> {
 const approvals: ApprovalPort = {
   async request(req: ApprovalRequest): Promise<ApprovalDecision> {
     const a = req.action;
-    return askOperator(`⚠️ Approval needed\n\n${a.tool}  (${a.effect}/${a.risk})\nargs: ${JSON.stringify(a.args).slice(0, 300)}\n\n${req.reason}${req.advice ? `\n\n💡 ${req.advice}` : ""}`);
+    const sg = req.sessionGrant;
+    const still = sg?.offered && !sg.coversThis && sg.because ? `\n\n(Steps like this are still asked under allow-all: ${sg.because}.)` : "";
+    return askOperator(`⚠️ Approval needed\n\n${a.tool}  (${a.effect}/${a.risk})\nargs: ${JSON.stringify(a.args).slice(0, 300)}\n\n${req.reason}${req.advice ? `\n\n💡 ${req.advice}` : ""}${still}`, { allowAll: sg?.offered === true });
   },
 };
 
@@ -87,8 +92,12 @@ async function onCallback(cbq: TelegramCallbackQuery): Promise<void> {
   const resolver = tok ? pendingApprovals.get(tok) : undefined;
   if (resolver && tok) {
     pendingApprovals.delete(tok);
-    resolver({ approved: kind === "a", ...(kind === "a" ? {} : { outcome: "declined" as const, reason: "rejected via Telegram" }) });
-    await client.answerCallbackQuery(cbq.id, kind === "a" ? "Approved ✅" : "Rejected ❌");
+    const yes = kind === "a" || kind === "g";
+    resolver(yes
+      ? { approved: true, ...(kind === "g" ? { sessionGrant: true } : {}) }
+      : { approved: false, outcome: "declined" as const, reason: "rejected via Telegram" });
+    if (kind === "g") seenGrant = alil.sessionGrant(); // our own start: no "started elsewhere" notice
+    await client.answerCallbackQuery(cbq.id, kind === "g" ? "Approved ✅ · allowing all for 30 min" : yes ? "Approved ✅" : "Rejected ❌");
   } else {
     await client.answerCallbackQuery(cbq.id, "This approval expired — send the request again.");
   }
@@ -113,6 +122,20 @@ const binding: ChannelBinding = {
   },
 };
 const alil = createAlil({ modelId, debug: debugEnabled(), episodeSummarizer: "llm" }, binding);
+
+// ── Allow-all notices: a grant started or ended from another channel is announced here ─────────
+const hhmm = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+let seenGrant = alil.sessionGrant();
+function checkGrantChange(): void {
+  const now = alil.sessionGrant();
+  if (now && now.id !== seenGrant?.id) {
+    void client.sendMessage(allowedUserId, `🔓 Allow-all started from ${now.by} — Alil won't ask for approval until ${hhmm(now.expiresAt)}. /revoke to end it.`).catch(() => {});
+  } else if (!now && seenGrant) {
+    const expired = seenGrant.expiresAt <= Date.now();
+    void client.sendMessage(allowedUserId, expired ? "🔒 Allow-all expired — Alil asks for approval again." : "🔒 Allow-all was revoked — Alil asks for approval again.").catch(() => {});
+  }
+  seenGrant = now;
+}
 
 // getUpdates offset persisted in the memory DB so a restart never drops/replays messages.
 function loadOffset(): number {
@@ -146,6 +169,19 @@ async function onMessage(msg: TelegramMessage): Promise<void> {
     } catch (e) {
       await client.sendMessage(msg.chat.id, `plan error: ${(e as Error).message}`);
     }
+    return;
+  }
+  // Shared 30-minute "allow all" — the same grant the browser and the terminal see.
+  if (/^\/grant(@\w+)?$/.test(text)) {
+    const g = alil.startSessionGrant();
+    seenGrant = g;
+    await client.sendMessage(msg.chat.id, `🔓 Allowing all until ${hhmm(g.expiresAt)} (30 min), in every channel.\nStill asked: commands after reading web content, and edits to Alil's own policy/ledger. Hard denies still deny.\n/revoke to end it now.`);
+    return;
+  }
+  if (/^\/revoke(@\w+)?$/.test(text)) {
+    const g = alil.revokeSessionGrant();
+    seenGrant = null;
+    await client.sendMessage(msg.chat.id, g ? "🔒 Allow-all ended — Alil asks for approval again in every channel." : "No allow-all was active.");
     return;
   }
   const lensReply = await handleLensCommand(alil, text);
@@ -214,6 +250,6 @@ async function verifyToken(): Promise<void> {
 
 await verifyToken();
 alil.start();
-await runTelegramLoop({ client, authorizedUserId: allowedUserId, onMessage, onCallback, loadOffset, saveOffset, signal: controller.signal, onPoll: () => alil.heartbeat("telegram.poll") });
+await runTelegramLoop({ client, authorizedUserId: allowedUserId, onMessage, onCallback, loadOffset, saveOffset, signal: controller.signal, onPoll: () => { alil.heartbeat("telegram.poll"); checkGrantChange(); } });
 alil.stop();
 console.log("stopped.");

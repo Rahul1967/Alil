@@ -23,7 +23,8 @@ export type {
 } from "./rules.ts";
 export { credentialBlock } from "./hooks/credential-block.ts";
 export type { GuardHook } from "./hooks/types.ts";
-export { GrantStore, captureBinding, verifyBinding } from "./approval/index.ts";
+export { GrantStore, captureBinding, verifyBinding, SessionGrant, SESSION_GRANT_MS, kvSessionGrantStore, memorySessionGrantStore } from "./approval/index.ts";
+export type { SessionGrantState, SessionGrantStore } from "./approval/index.ts";
 export type {
   ApprovalPort,
   ApprovalRequest,

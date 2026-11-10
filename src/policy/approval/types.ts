@@ -45,6 +45,10 @@ export interface ApprovalRequest {
   grantable?: boolean;
   /** When not grantable: why, in plain words, for the prompt. */
   notGrantableBecause?: string;
+  /** The 30-minute "allow all" session grant (session-grant.ts). Present when the boundary has one
+   * wired: a channel may offer "approve + allow all for 30 min". `coversThis` says whether such a
+   * grant would cover actions like this one; when false, `because` says why. */
+  sessionGrant?: { offered: boolean; coversThis: boolean; because?: string };
 }
 
 /**
@@ -60,6 +64,8 @@ export interface ApprovalDecision {
   reason?: string;
   /** On a non-approval: who/what ended it. Absent ⇒ recorded as `by: "unknown"`, never as the operator. */
   outcome?: ApprovalOutcome;
+  /** On an approval: also start (or extend) the shared 30-minute session grant. Ignored on a decline. */
+  sessionGrant?: boolean;
 }
 
 /** The seam: the boundary requests approval; an implementation decides how to ask. */

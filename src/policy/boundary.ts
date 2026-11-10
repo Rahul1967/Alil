@@ -12,6 +12,8 @@ import type { ToolRegistry } from "../execution/tools/registry.ts";
 import type { Executor } from "../execution/executor.ts";
 import type { ApprovalPort } from "./approval/types.ts";
 import type { GrantStore } from "./approval/grants.ts";
+import type { SessionGrant } from "./approval/session-grant.ts";
+import { sessionGrantExclusion } from "./approval/session-grant.ts";
 import { captureBinding, verifyBinding } from "./approval/binding.ts";
 
 /**
@@ -31,6 +33,9 @@ export interface BoundaryDeps {
   approvals?: ApprovalPort;
   /** Optional. Present with `approvals` ⇒ grants can cover an `ask` without re-prompting. */
   grants?: GrantStore;
+  /** Optional. The operator's shared 30-minute "allow all" (session-grant.ts). Covers an `ask`
+   * unless sessionGrantExclusion says otherwise; never turns a deny into anything else. */
+  sessionGrant?: SessionGrant;
   /** Optional. Records every policy decision (allow/ask/deny), its source, and how it resolved. */
   audit?: AuditSink;
   /**
@@ -93,7 +98,7 @@ export class PolicyBoundary implements ActionSink {
   }
 
   async #requestAndAct(action: ActionContract, decision: string, decidedBy: string, reason: string, fresh = false): Promise<ToolResult> {
-    const { approvals, grants } = this.#deps;
+    const { approvals, grants, sessionGrant } = this.#deps;
 
     // Don't spend an approval on an action that can't run: arguments the tool would reject are an
     // error now, before the operator is asked (the executor still re-validates after approval).
@@ -130,6 +135,14 @@ export class PolicyBoundary implements ActionSink {
         return this.#execute(action);
       }
     }
+    const sessionWhyNot = sessionGrantExclusion(action, fresh);
+    if (sessionGrant && sessionWhyNot === null) {
+      const sg = sessionGrant.active();
+      if (sg) {
+        this.#record(action, decision, decidedBy, reason, "grant-covered", { sessionGrant: sg.id, grantBy: sg.by });
+        return this.#execute(action);
+      }
+    }
 
     // Prompt the operator. The binding freezes the action for a post-approval drift check.
     const binding = captureBinding(action, this.#deps.workspaceRoot);
@@ -146,6 +159,7 @@ export class PolicyBoundary implements ActionSink {
         ...(advice ? { advice } : {}),
         grantable: grants !== undefined && whyNot === null,
         ...(whyNot ? { notGrantableBecause: whyNot } : {}),
+        ...(sessionGrant ? { sessionGrant: { offered: true, coversThis: sessionWhyNot === null, ...(sessionWhyNot ? { because: sessionWhyNot } : {}) } } : {}),
       });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
@@ -168,6 +182,13 @@ export class PolicyBoundary implements ActionSink {
     // Don't mint a standing grant for non-grantable actions (execute / high-risk) — it would
     // never be honored anyway, and shouldn't look like it grants future destructive commands.
     if (approvalDecision.scope && grants && grantable) grants.mint(approvalDecision.scope);
+    // "Approve + allow all 30 min": start the shared grant. Logged as its own ledger event.
+    let sessionStarted: string | undefined;
+    if (approvalDecision.sessionGrant === true && sessionGrant) {
+      const sg = sessionGrant.start();
+      sessionStarted = sg.id;
+      this.#deps.audit?.append("grant.session", { event: "start", id: sg.id, by: sg.by, expiresAt: new Date(sg.expiresAt).toISOString(), via: "approval", ...(this.#deps.turnId?.() ? { turnId: this.#deps.turnId() } : {}) });
+    }
 
     // TOCTOU: the action must not have drifted since approval.
     if (!verifyBinding(binding, action, this.#deps.workspaceRoot)) {
@@ -179,6 +200,7 @@ export class PolicyBoundary implements ActionSink {
       by: "operator",
       approvalWaitMs,
       ...(approvalDecision.scope && grants && grantable ? { grantMinted: true } : {}),
+      ...(sessionStarted ? { sessionGrantStarted: sessionStarted } : {}),
     });
     return { ...(await this.#execute(action)), approvalWaitMs };
   }

@@ -298,19 +298,29 @@ function renderApproval(a) {
   btns.className = "approval-btns";
   const approve = Object.assign(document.createElement("button"), { className: "approve", textContent: "Approve & run" });
   const reject = Object.assign(document.createElement("button"), { className: "reject", textContent: "Reject" });
-  const answer = async (approved) => {
+  // "Approve + allow all for 30 min": the shared session grant (same one Telegram and the terminal see).
+  const sg = a.sessionGrant;
+  const allowAll = sg && sg.offered
+    ? Object.assign(document.createElement("button"), { className: "allow-all", textContent: "Approve + allow all 30 min", title: "Approve this, and stop asking in every channel for 30 minutes" })
+    : null;
+  if (sg && sg.offered && !sg.coversThis && sg.because) {
+    card.appendChild(Object.assign(document.createElement("div"), { className: "approval-grant-note", textContent: `Steps like this one are still asked under allow-all: ${sg.because}.` }));
+  }
+  const answer = async (approved, all = false) => {
     approve.disabled = reject.disabled = true;
+    if (allowAll) allowAll.disabled = true;
     try {
       await fetch("/api/approval", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ id: a.id, approved }),
+        body: JSON.stringify({ id: a.id, approved, ...(all ? { allowAll: true } : {}) }),
       });
     } catch (e) {
       addNote("approval failed: " + e.message);
     }
+    if (all) void refreshGrant();
     card.classList.add("resolved");
-    head.textContent = (approved ? "Approved — running" : "Rejected — not run") + ` · ${a.tool}`;
+    head.textContent = (approved ? (all ? "Approved — allowing all for 30 min" : "Approved — running") : "Rejected — not run") + ` · ${a.tool}`;
     btns.remove();
     // The turn resumes now — flip the indicator back to "thinking" until the reply lands (or the
     // next approval parks). Without this the "waiting for approval" note would linger misleadingly.
@@ -319,6 +329,7 @@ function renderApproval(a) {
   approve.addEventListener("click", () => answer(true));
   reject.addEventListener("click", () => answer(false));
   btns.appendChild(approve);
+  if (allowAll) { allowAll.addEventListener("click", () => answer(true, true)); btns.appendChild(allowAll); }
   btns.appendChild(reject);
   card.appendChild(btns);
   // Render where the operator is looking: a plan run is watched from the Plan tab.
@@ -1264,5 +1275,44 @@ setInterval(pollProactive, 3000);
 // otherwise never render the pending card. An always-on poller means a parked approval is always
 // surfaced — the fix for "the turn is waiting but no Approve/Reject card appeared".
 setInterval(pollApprovals, 1000);
+
+// ── Shared 30-minute "allow all": header pill shows it from any channel; click to start / revoke ──
+const grantPill = document.getElementById("grantPill");
+let grantState = { active: false };
+function renderGrant() {
+  if (!grantPill) return;
+  if (grantState.active) {
+    const left = Math.max(0, Math.round((new Date(grantState.expiresAt).getTime() - Date.now()) / 1000));
+    const mm = Math.floor(left / 60), ss = String(left % 60).padStart(2, "0");
+    grantPill.textContent = `🔓 allow all · ${mm}:${ss} left · revoke`;
+    grantPill.classList.add("on");
+    if (left === 0) void refreshGrant();
+  } else {
+    grantPill.textContent = "🔒 ask each step";
+    grantPill.classList.remove("on");
+  }
+}
+async function refreshGrant(method = "GET") {
+  try {
+    const init = method === "POST" ? { method, headers: { "content-type": "application/json" }, body: "{}" } : { method };
+    grantState = await (await fetch("/api/grant", init)).json();
+  } catch { /* keep the last state */ }
+  renderGrant();
+}
+if (grantPill) {
+  grantPill.addEventListener("click", async () => {
+    if (grantState.active) {
+      await refreshGrant("DELETE");
+      addNote("Allow-all revoked — Alil asks again in every channel.");
+    } else {
+      if (!confirm("Allow all for 30 minutes?\n\nAlil will stop asking for approval in the browser, Telegram and the terminal. Still asked: commands after reading web content, and edits to Alil's own policy/ledger. Hard denies still deny.")) return;
+      await refreshGrant("POST");
+      addNote("Allowing all for 30 min in every channel. Click the 🔓 pill to revoke.");
+    }
+  });
+  void refreshGrant();
+  setInterval(refreshGrant, 10_000); // picks up a grant started or revoked from Telegram / the terminal
+  setInterval(renderGrant, 1000);
+}
 
 health();

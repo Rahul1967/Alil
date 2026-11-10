@@ -31,14 +31,18 @@ const approvals: ApprovalPort = {
     );
     let ans: string;
     try {
-      // Offer a grant only when the boundary would honour it; otherwise say why there is none.
-      if (!req.grantable && req.notGrantableBecause) console.log(`    (no grant: ${req.notGrantableBecause})`);
-      ans = (await rl.question(req.grantable ? "    [y] once  [g] grant 10×/30m  [n] deny › " : "    [y] once  [n] deny › ")).trim().toLowerCase();
+      // Same three answers as the browser and Telegram. [a] starts the shared 30-minute allow-all.
+      const sg = req.sessionGrant;
+      if (sg?.offered && !sg.coversThis && sg.because) console.log(`    (still asked under allow-all: ${sg.because})`);
+      ans = (await rl.question(sg?.offered ? "    [y] approve  [a] approve + allow all 30 min  [n] reject › " : "    [y] approve  [n] reject › ")).trim().toLowerCase();
     } catch {
       return { approved: false, outcome: "unreachable", reason: "no input" };
     }
     if (ans === "y") return { approved: true };
-    if (ans === "g" && req.grantable) return { approved: true, scope: { tool: a.tool, maxUses: 10, ttlMs: 30 * 60_000, task: "repl-session" } };
+    if (ans === "a" && req.sessionGrant?.offered) {
+      console.log("    🔓 allowing all for 30 min in every channel — /revoke to end");
+      return { approved: true, sessionGrant: true };
+    }
     return { approved: false, outcome: "declined", reason: "operator declined" };
   },
 };
@@ -114,6 +118,15 @@ for (;;) {
     break;
   }
   if (text === "/exit" || text === "/quit") break;
+  if (text === "/grant") {
+    const g = alil.startSessionGrant();
+    console.log(`  🔓 allowing all until ${new Date(g.expiresAt).toLocaleTimeString()} (30 min), in every channel. Still asked: commands after reading web content, edits to Alil's own policy/ledger. /revoke to end.`);
+    continue;
+  }
+  if (text === "/revoke") {
+    console.log(alil.revokeSessionGrant() ? "  🔒 allow-all ended — Alil asks again in every channel" : "  no allow-all was active");
+    continue;
+  }
   if (text.length === 0) continue;
 
   const planMatch = text.match(/^\/plan(-dry)?\s+([\s\S]+)$/);
