@@ -1276,6 +1276,48 @@ setInterval(pollProactive, 3000);
 // surfaced — the fix for "the turn is waiting but no Approve/Reject card appeared".
 setInterval(pollApprovals, 1000);
 
+// ── Live activity: each call allow-all approved without asking, and Stop events ──────────────────
+let activityAfter = -1; // -1 ⇒ first poll only learns the cursor (don't replay old lines on load)
+async function pollActivity() {
+  try {
+    const j = await (await fetch(`/api/activity?after=${Math.max(0, activityAfter)}`)).json();
+    if (activityAfter >= 0) {
+      for (const a of j.items || []) {
+        if (empty) empty.remove();
+        const n = document.createElement("div");
+        n.className = `note ${a.kind}`;
+        n.textContent = a.kind === "auto" ? `🔓 auto-approved · ${a.text}` : `⏹ ${a.text}`;
+        log.appendChild(n);
+        if (a.kind === "stop") { void refreshGrant(); setTurnWaiting(false); }
+      }
+      if ((j.items || []).length) scrollDown();
+    }
+    activityAfter = j.last ?? activityAfter;
+  } catch { /* transient */ }
+}
+setInterval(pollActivity, 1000);
+void pollActivity();
+
+const stopBtn = document.getElementById("stopBtn");
+if (stopBtn) {
+  stopBtn.addEventListener("click", async () => {
+    stopBtn.disabled = true;
+    try {
+      await fetch("/api/stop", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+      // Drop any approval cards still on screen: the boundary has already given up on them.
+      for (const c of document.querySelectorAll(".approval:not(.resolved)")) {
+        c.classList.add("resolved");
+        c.querySelector(".approval-btns")?.remove();
+        const h = c.querySelector(".approval-head");
+        if (h) h.textContent = "Stopped — not run";
+      }
+      void pollActivity();
+    } finally {
+      stopBtn.disabled = false;
+    }
+  });
+}
+
 // ── Shared 30-minute "allow all": header pill shows it from any channel; click to start / revoke ──
 const grantPill = document.getElementById("grantPill");
 let grantState = { active: false };
@@ -1305,9 +1347,9 @@ if (grantPill) {
       await refreshGrant("DELETE");
       addNote("Allow-all revoked — Alil asks again in every channel.");
     } else {
-      if (!confirm("Allow all for 30 minutes?\n\nAlil will stop asking for approval in the browser, Telegram and the terminal. Still asked: commands after reading web content, and edits to Alil's own policy/ledger. Hard denies still deny.")) return;
+      if (!confirm("Allow all for 30 minutes?\n\nAlil stops asking in the browser, Telegram and the terminal, and shows every call it auto-approves.\nStill asked: high-risk steps and commands, anything that can't be undone (editing or deleting a file, forgetting, sending), anything that costs money, and changes to Alil's own files.\n⏹ Stop halts everything at once.")) return;
       await refreshGrant("POST");
-      addNote("Allowing all for 30 min in every channel. Click the 🔓 pill to revoke.");
+      addNote("Allowing all for 30 min in every channel. Each auto-approved call is shown here. ⏹ Stop or the 🔓 pill ends it.");
     }
   });
   void refreshGrant();

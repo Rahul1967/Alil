@@ -132,3 +132,19 @@ test("sealing an intact ledger is refused (nothing to seal)", () => {
   void createHash;
   rmSync(join(path, ".."), { recursive: true, force: true });
 });
+
+test("a caller's fields can't overwrite seq, at, evt or prevHash", async () => {
+  const { AuditLedger } = await import("../src/gateway/audit-ledger.ts");
+  const { mkdtemp } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = await mkdtemp(join(tmpdir(), "alil-ledger-fields-"));
+  const l = new AuditLedger(join(dir, "audit.jsonl"));
+  l.append("a");
+  const r = l.append("b", { seq: 99, at: "1999-01-01T00:00:00.000Z", evt: "forged", prevHash: "x", note: "kept" });
+  assert.equal(r.seq, 2);
+  assert.equal(r.evt, "b");
+  assert.notEqual(r.at, "1999-01-01T00:00:00.000Z");
+  assert.equal((r as Record<string, unknown>)["note"], "kept");
+  assert.equal(l.verify().ok, true);
+});

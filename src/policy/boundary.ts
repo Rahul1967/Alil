@@ -15,6 +15,7 @@ import type { GrantStore } from "./approval/grants.ts";
 import type { SessionGrant } from "./approval/session-grant.ts";
 import { sessionGrantExclusion } from "./approval/session-grant.ts";
 import { captureBinding, verifyBinding } from "./approval/binding.ts";
+import { currentTurn } from "../telemetry/context.ts";
 
 /**
  * Where the boundary records its decisions. Structurally satisfied by the gateway's AuditLedger
@@ -51,6 +52,13 @@ export interface BoundaryDeps {
   turnId?: () => string | undefined;
   /** Optional: verifies that a taint source is a file the operator uploaded (see provenance-check). */
   operatorUpload?: (source: string) => boolean;
+  /** Optional: called for every action the session grant approved without asking, so the channel
+   * can show it — allow-all is never silent. Must not throw (errors are swallowed). */
+  onAutoApproved?: (e: { action: ActionContract; grantId: string; by: string }) => void;
+  /** Optional: why this action touches Alil's own protected files (policy/self-protect.ts), else
+   * null. A match raises the action to `critical`: always asked, never grant-covered, and denied
+   * outright when the turn read untrusted content. */
+  protectedPath?: (action: ActionContract) => string | null;
 }
 
 /**
@@ -74,12 +82,25 @@ export class PolicyBoundary implements ActionSink {
     const config = await this.#deps.rules.load();
 
     // 1. Classify (unknown tool ⇒ forced ask), then apply rule-driven risk raises (raise-only).
+    // 0. A stopped turn starts nothing new.
+    const stopped = turnSignal();
+    if (stopped?.aborted) {
+      this.#record(proposed.action, "deny", "operator", "stopped", "denied:stopped", { by: "operator" });
+      return denied(proposed.action.id, "stopped by the operator — not run");
+    }
+
     const classified = classify(proposed.action, tools, this.#deps.executor.context);
     const unknown = classified.unknown;
-    const action = applyRiskRaises(classified.action, config.rules);
+    let action = applyRiskRaises(classified.action, config.rules);
+    // Alil's own source/config/ledger/memory: critical, whatever rules say (raise-only).
+    let protectedWhy: string | null = null;
+    try { protectedWhy = this.#deps.protectedPath?.(action) ?? null; } catch { protectedWhy = "could not check whether the path is protected"; }
+    if (protectedWhy) action = { ...action, risk: "critical" };
 
     // 2. Pipeline verdict, then 3. provenance escalation.
-    const base = unknown ? ask("classifier", `unknown tool "${action.tool}"`) : evaluate(action, config, hooks);
+    let base = unknown ? ask("classifier", `unknown tool "${action.tool}"`) : evaluate(action, config, hooks);
+    // A protected path is never allowed outright (e.g. a write the mode would permit).
+    if (protectedWhy && base.decision === "allow" && action.effect !== "read") base = ask("self-protection", protectedWhy);
     const verdict = escalateForProvenance(base, action, this.#deps.operatorUpload ? { operatorUpload: this.#deps.operatorUpload } : {});
 
     // 4. Act.
@@ -140,6 +161,7 @@ export class PolicyBoundary implements ActionSink {
       const sg = sessionGrant.active();
       if (sg) {
         this.#record(action, decision, decidedBy, reason, "grant-covered", { sessionGrant: sg.id, grantBy: sg.by });
+        try { this.#deps.onAutoApproved?.({ action, grantId: sg.id, by: sg.by }); } catch { /* display only */ }
         return this.#execute(action);
       }
     }
@@ -148,9 +170,10 @@ export class PolicyBoundary implements ActionSink {
     const binding = captureBinding(action, this.#deps.workspaceRoot);
     let approvalDecision;
     const waitStart = Date.now();
+    const signal = turnSignal();
     try {
       const whyNot = notGrantableReason(action, fresh);
-      approvalDecision = await approvals.request({
+      approvalDecision = await untilStopped(signal, approvals.request({
         id: `apr_${this.#nonce}_${++this.#seq}`,
         action,
         binding,
@@ -160,7 +183,8 @@ export class PolicyBoundary implements ActionSink {
         grantable: grants !== undefined && whyNot === null,
         ...(whyNot ? { notGrantableBecause: whyNot } : {}),
         ...(sessionGrant ? { sessionGrant: { offered: true, coversThis: sessionWhyNot === null, ...(sessionWhyNot ? { because: sessionWhyNot } : {}) } } : {}),
-      });
+        ...(signal ? { signal } : {}),
+      }));
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       const approvalWaitMs = Date.now() - waitStart;
@@ -168,6 +192,10 @@ export class PolicyBoundary implements ActionSink {
       return { ...denied(action.id, `approval error (fail-closed): ${detail}`), approvalWaitMs };
     }
     const approvalWaitMs = Date.now() - waitStart;
+    if (approvalDecision === STOPPED) {
+      this.#record(action, decision, decidedBy, reason, "denied:stopped", { by: "operator", approvalWaitMs });
+      return { ...denied(action.id, "stopped by the operator — not run"), approvalWaitMs };
+    }
 
     if (!approvalDecision.approved) {
       const { resolution, by, summary } = notApproved(approvalDecision);
@@ -241,6 +269,23 @@ function notGrantableReason(action: ActionContract, fresh: boolean): string | nu
   if (action.effect === "execute" || action.risk === "high" || action.risk === "critical") return "high-risk and command actions are approved every time";
   if (fresh) return "this rule always asks fresh";
   return null;
+}
+
+function turnSignal(): AbortSignal | undefined {
+  return currentTurn()?.signal;
+}
+
+const STOPPED = Symbol("stopped");
+
+/** The promise's value, or STOPPED as soon as the signal aborts (the promise is abandoned). */
+function untilStopped<T>(signal: AbortSignal | undefined, p: Promise<T>): Promise<T | typeof STOPPED> {
+  if (!signal) return p;
+  if (signal.aborted) return Promise.resolve(STOPPED);
+  return new Promise((resolve, reject) => {
+    const onAbort = () => resolve(STOPPED);
+    signal.addEventListener("abort", onAbort, { once: true });
+    p.then((v) => { signal.removeEventListener("abort", onAbort); resolve(v); }, (e) => { signal.removeEventListener("abort", onAbort); reject(e); });
+  });
 }
 
 function denied(actionId: string, summary: string): ToolResult {

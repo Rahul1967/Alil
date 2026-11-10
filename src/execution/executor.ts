@@ -1,6 +1,7 @@
 import type { ActionContract, ToolResult } from "../core/types.ts";
 import type { AnyTool, ToolContext } from "./tools/types.ts";
 import { SandboxEscape } from "./sandbox.ts";
+import { currentTurn } from "../telemetry/context.ts";
 
 /**
  * Runs an allowed action's tool: validates args, enforces idempotency, dispatches to the
@@ -34,8 +35,13 @@ export class Executor {
       });
     }
 
+    // Hard Stop: a stopped turn runs nothing, and a running tool is cut off at once (its own work
+    // may finish in the background — the shell kills its process group itself; see shell.ts).
+    const signal = currentTurn()?.signal;
+    if (signal?.aborted) return { actionId: action.id, outcome: "error", summary: "stopped by the operator — not run" };
     try {
-      const out = await tool.run(validated.value, this.#ctx);
+      const out = await raceStop(tool.run(validated.value, this.#ctx), signal);
+      if (out === STOPPED) return { actionId: action.id, outcome: "error", summary: "stopped by the operator — the tool was cut off before it finished" };
       // Harness-injected verification: for a mutating tool that declares `verify`, run an
       // independent read-back and fold it into the observation the model sees. This makes a claim
       // of success structurally downstream of a real check — the model cannot report "done" without
@@ -71,4 +77,15 @@ export class Executor {
     this.#done.set(id, result);
     return result;
   }
+}
+
+const STOPPED = Symbol("stopped");
+
+function raceStop<T>(p: Promise<T>, signal: AbortSignal | undefined): Promise<T | typeof STOPPED> {
+  if (!signal) return p;
+  return new Promise((resolve, reject) => {
+    const onAbort = () => resolve(STOPPED);
+    signal.addEventListener("abort", onAbort, { once: true });
+    p.then((v) => { signal.removeEventListener("abort", onAbort); resolve(v); }, (e) => { signal.removeEventListener("abort", onAbort); reject(e); });
+  });
 }

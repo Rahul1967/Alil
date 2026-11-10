@@ -216,6 +216,10 @@
     .approval-btns .allow-all:hover { background: color-mix(in srgb, var(--signal) 10%, var(--panel)); }
     .approval-grant-note { margin: 0 15px 10px; font-size: 12px; color: var(--ink-soft); }
     .grant-pill { cursor: pointer; }
+    .stop-btn { cursor: pointer; color: var(--taint); border-color: color-mix(in srgb, var(--taint) 45%, var(--line)); }
+    .stop-btn:hover { background: color-mix(in srgb, var(--taint) 10%, var(--panel)); }
+    .note.auto { opacity: .85; font-family: "IBM Plex Mono", monospace; font-size: 11.5px; }
+    .note.stop { color: var(--taint); font-weight: 600; }
     .grant-pill:hover { border-color: var(--line-strong); color: var(--ink); }
     .grant-pill.on { color: var(--signal); border-color: var(--signal); background: color-mix(in srgb, var(--signal) 8%, var(--panel)); }
     .approval-btns .reject { background: var(--panel); color: var(--ink); border-color: var(--line-strong); }
@@ -449,7 +453,8 @@
     <label class="readout lens-pick" title="Lens: Alil's focus. Same memory and tools; stricter rules only.">lens
       <select id="lensSelect"><option value="">none</option></select>
     </label>
-    <button type="button" class="readout grant-pill" id="grantPill" title="Allow all for 30 min: Alil stops asking in every channel (UI, Telegram, terminal). Commands after reading web content, and Alil's own policy/ledger files, are still asked. Hard denies still deny.">🔒 ask each step</button>
+    <button type="button" class="readout grant-pill" id="grantPill" title="Allow all for 30 min: Alil stops asking in every channel (UI, Telegram, terminal) and shows each call it auto-approves. Still asked: high-risk steps and commands, anything that can't be undone (editing or deleting a file, forgetting, sending), anything that costs money, and Alil's own files. Hard denies still deny.">🔒 ask each step</button>
+    <button type="button" class="readout stop-btn" id="stopBtn" title="Stop: immediately stops what Alil is doing in every channel (running turn, pending approvals, running commands) and ends allow-all.">⏹ stop</button>
     <span class="spacer"></span>
     <div class="toggle">
       <button id="tabChat" class="active">Chat</button>

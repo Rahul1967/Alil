@@ -49,6 +49,9 @@ export interface ApprovalRequest {
    * wired: a channel may offer "approve + allow all for 30 min". `coversThis` says whether such a
    * grant would cover actions like this one; when false, `because` says why. */
   sessionGrant?: { offered: boolean; coversThis: boolean; because?: string };
+  /** Aborts when the operator presses Stop (or the turn is cancelled) while this is pending: the
+   * boundary has already treated it as not approved — a channel should drop or mark its prompt. */
+  signal?: AbortSignal;
 }
 
 /**

@@ -1,4 +1,5 @@
 import { writeFile, mkdir, readFile, stat } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { dirname } from "node:path";
 import type { ToolImpl, ToolContext, ValidateResult, ToolRunResult } from "./types.ts";
 
@@ -22,6 +23,15 @@ export const fsWrite: ToolImpl<FsWriteArgs> = {
   effect: "write",
   risk: "medium",
   reversible: false,
+
+  // Creating a NEW file can be undone (delete it); overwriting an existing one cannot. The session
+  // grant covers only reversible steps, so this is what lets allow-all write new notes but still
+  // ask before replacing a file. Unresolvable path ⇒ the conservative default.
+  refine(args, ctx) {
+    const p = args["path"];
+    if (typeof p !== "string" || p.length === 0) return null;
+    return existsSync(ctx.sandbox.resolve(p)) ? null : { effect: "write", risk: "medium", reversible: true };
+  },
 
   validate(args): ValidateResult<FsWriteArgs> {
     const path = args["path"];
