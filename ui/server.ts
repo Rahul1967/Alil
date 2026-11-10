@@ -37,6 +37,7 @@ const modelId = process.env.BEDROCK_MODEL_ID ?? "global.anthropic.claude-sonnet-
 const APPROVAL_TIMEOUT_MS = 5 * 60_000;
 interface PendingApproval {
   id: string; tool: string; effect: string; risk: string; argsPreview: string; reason: string; advice?: string;
+  sessionGrant?: { offered: boolean; coversThis: boolean; because?: string };
   resolve: (d: ApprovalDecision) => void;
 }
 const pendingApprovals = new Map<string, PendingApproval>();
@@ -67,7 +68,7 @@ function fullArgs(args: unknown): string {
 const approvals: ApprovalPort = {
   request(req: ApprovalRequest): Promise<ApprovalDecision> {
     const a = req.action;
-    return askInPage({ id: req.id, tool: a.tool, effect: a.effect, risk: a.risk, argsPreview: fullArgs(a.args), reason: req.reason, ...(req.advice ? { advice: req.advice } : {}) });
+    return askInPage({ id: req.id, tool: a.tool, effect: a.effect, risk: a.risk, argsPreview: fullArgs(a.args), reason: req.reason, ...(req.advice ? { advice: req.advice } : {}), ...(req.sessionGrant ? { sessionGrant: req.sessionGrant } : {}) });
   },
 };
 
@@ -378,18 +379,28 @@ async function handle(req: import("node:http").IncomingMessage, res: import("nod
 
   // ── HITL ────────────────────────────────────────────────────────────────────
   if (req.method === "GET" && url.pathname === "/api/approvals") {
-    return json(200, { items: [...pendingApprovals.values()].map((p) => ({ id: p.id, tool: p.tool, effect: p.effect, risk: p.risk, args: p.argsPreview, reason: p.reason, ...(p.advice ? { advice: p.advice } : {}) })) });
+    return json(200, { items: [...pendingApprovals.values()].map((p) => ({ id: p.id, tool: p.tool, effect: p.effect, risk: p.risk, args: p.argsPreview, reason: p.reason, ...(p.advice ? { advice: p.advice } : {}), ...(p.sessionGrant ? { sessionGrant: p.sessionGrant } : {}) })) });
   }
   if (req.method === "POST" && url.pathname === "/api/approval") {
     try {
-      const body = JSON.parse((await readBody(req)) || "{}") as { id?: string; approved?: boolean };
+      const body = JSON.parse((await readBody(req)) || "{}") as { id?: string; approved?: boolean; allowAll?: boolean };
       const pending = body.id ? pendingApprovals.get(body.id) : undefined;
       if (!pending) return json(404, { error: "no such pending approval (it may have expired)" });
-      pending.resolve(body.approved ? { approved: true } : { approved: false, outcome: "declined", reason: "declined in the browser" });
+      pending.resolve(body.approved
+        ? { approved: true, ...(body.allowAll === true ? { sessionGrant: true } : {}) }
+        : { approved: false, outcome: "declined", reason: "declined in the browser" });
       return json(200, { ok: true });
     } catch (e) {
       return json(500, { error: (e as Error).message });
     }
+  }
+
+  // ── Shared 30-minute "allow all" (same grant as Telegram and the terminal) ──────────────────
+  if (url.pathname === "/api/grant") {
+    const view = (g: ReturnType<typeof alil.sessionGrant>) => (g ? { active: true, id: g.id, by: g.by, expiresAt: new Date(g.expiresAt).toISOString(), remainingS: Math.max(0, Math.round((g.expiresAt - Date.now()) / 1000)) } : { active: false });
+    if (req.method === "GET") return json(200, view(alil.sessionGrant()));
+    if (req.method === "POST") return json(200, view(alil.startSessionGrant()));
+    if (req.method === "DELETE") { alil.revokeSessionGrant(); return json(200, view(null)); }
   }
 
   // ── Ambient inject: recorded (tainted) in the world-model, may wake an unprompted gated turn ──

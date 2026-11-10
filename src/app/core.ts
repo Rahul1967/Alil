@@ -6,7 +6,8 @@ import type { Provenance, TranscriptLine, ActionContract, ToolResult, Fragment }
 import { ProviderRegistry, BedrockProvider } from "../providers/index.ts";
 import { PromptAssembler, FilePersonaSource } from "../prompts/index.ts";
 import type { KnowledgeSource } from "../prompts/types.ts";
-import { PolicyBoundary, YamlRuleSource, LayeredRuleSource, credentialBlock, GrantStore } from "../policy/index.ts";
+import { PolicyBoundary, YamlRuleSource, LayeredRuleSource, credentialBlock, GrantStore, SessionGrant, kvSessionGrantStore } from "../policy/index.ts";
+import type { SessionGrantState } from "../policy/index.ts";
 import type { ApprovalPort } from "../policy/index.ts";
 import { ToolRegistry, Executor, Sandbox, ReadTracker, RegistryToolCatalog, DEFAULT_TOOLS } from "../execution/index.ts";
 import { dossierMigratePreferences } from "../execution/tools/dossier-migrate-prefs.ts";
@@ -161,6 +162,7 @@ export class Alil {
   readonly #historyTokens: number;
   readonly #telemetry: Telemetry;
   readonly #heartbeats: Heartbeats;
+  readonly #sessionGrant: SessionGrant;
   #monitor: InvariantMonitor | null = null;
   #sweepTimer: ReturnType<typeof setInterval> | null = null;
   #sweeping = false;
@@ -190,6 +192,7 @@ export class Alil {
     this.#historyTokens = _config.historyTokens ?? DEFAULT_HISTORY_TOKENS;
     this.#telemetry = built.telemetry;
     this.#heartbeats = built.heartbeats;
+    this.#sessionGrant = built.sessionGrant;
     this.#recoverInterruptedTurn();
   }
 
@@ -489,6 +492,31 @@ export class Alil {
     return this.#telemetry;
   }
 
+  /**
+   * The operator's shared 30-minute "allow all" (src/policy/approval/session-grant.ts). One grant
+   * for every channel: started here or by "approve + 30 min" on a prompt, visible and revocable from
+   * the UI, Telegram and the terminal. Null when none is active.
+   */
+  sessionGrant(): SessionGrantState | null {
+    return this.#sessionGrant.active();
+  }
+
+  /** Start (or extend to a full 30 minutes) the shared grant. Recorded in the audit ledger. */
+  startSessionGrant(): SessionGrantState {
+    const g = this.#sessionGrant.start(this.channel);
+    this.#audit.append("grant.session", { event: "start", id: g.id, by: g.by, expiresAt: new Date(g.expiresAt).toISOString(), via: "command" });
+    return g;
+  }
+
+  /** End the shared grant now. Returns the grant that was active, if any. Recorded in the ledger. */
+  revokeSessionGrant(): SessionGrantState | null {
+    const g = this.#sessionGrant.revoke();
+    if (g) {
+      this.#audit.append("grant.session", { event: "revoke", id: g.id, by: this.channel, startedBy: g.by });
+    }
+    return g;
+  }
+
   /** Record that a long-running loop owned by the channel (e.g. the Telegram poller) is alive. */
   heartbeat(name: string): void {
     this.#heartbeats.beat(name);
@@ -618,6 +646,7 @@ interface BuiltCore {
   registry: ProviderRegistry;
   telemetry: Telemetry;
   heartbeats: Heartbeats;
+  sessionGrant: SessionGrant;
 }
 
 /**
@@ -725,6 +754,8 @@ export function createAlil(config: AlilConfig, binding: ChannelBinding): Alil {
     telemetry.error("memory.open", err);
   }
   const heartbeats = newHeartbeats(binding.channel, memory ? kvHeartbeatStore(memory.db) : undefined);
+  // Shared across processes through memory.db; without memory it is this process's alone.
+  const sessionGrant = new SessionGrant({ channel: binding.channel, ...(memory ? { store: kvSessionGrantStore(memory.db) } : {}) });
 
   // On-demand MCP layer: load server configs (if any) and build a lazily-connecting registry. The
   // mcp.* meta-tools are always advertised (3 stable, cheap entries), but individual MCP tool
@@ -760,6 +791,7 @@ export function createAlil(config: AlilConfig, binding: ChannelBinding): Alil {
     }),
     approvals: binding.approvals,
     grants: new GrantStore(),
+    sessionGrant,
     workspaceRoot: sandboxRoot,
     audit: auditSink,
     lensId: () => lenses.activeId(),
@@ -835,7 +867,7 @@ export function createAlil(config: AlilConfig, binding: ChannelBinding): Alil {
     },
   });
 
-  alil = new Alil(config, binding, { brain, actions: boundary, planService, ledger: audit, auditSink, logger, memory, episodes, world, dossier, ingestion, scheduler, eventBus, mcp: mcpRegistry, lenses, registry, telemetry, heartbeats });
+  alil = new Alil(config, binding, { brain, actions: boundary, planService, ledger: audit, auditSink, logger, memory, episodes, world, dossier, ingestion, scheduler, eventBus, mcp: mcpRegistry, lenses, registry, telemetry, heartbeats, sessionGrant });
   return alil;
 }
 

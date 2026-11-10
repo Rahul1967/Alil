@@ -212,6 +212,12 @@
     }
     .approval-btns .approve { background: var(--signal); color: #fff; }
     .approval-btns .approve:hover { filter: brightness(1.06); }
+    .approval-btns .allow-all { background: var(--panel); color: var(--signal); border-color: var(--signal); }
+    .approval-btns .allow-all:hover { background: color-mix(in srgb, var(--signal) 10%, var(--panel)); }
+    .approval-grant-note { margin: 0 15px 10px; font-size: 12px; color: var(--ink-soft); }
+    .grant-pill { cursor: pointer; }
+    .grant-pill:hover { border-color: var(--line-strong); color: var(--ink); }
+    .grant-pill.on { color: var(--signal); border-color: var(--signal); background: color-mix(in srgb, var(--signal) 8%, var(--panel)); }
     .approval-btns .reject { background: var(--panel); color: var(--ink); border-color: var(--line-strong); }
     .approval-btns .reject:hover { border-color: var(--taint); color: var(--taint); }
     .approval-btns button:disabled { opacity: .5; cursor: default; filter: none; }
@@ -443,6 +449,7 @@
     <label class="readout lens-pick" title="Lens: Alil's focus. Same memory and tools; stricter rules only.">lens
       <select id="lensSelect"><option value="">none</option></select>
     </label>
+    <button type="button" class="readout grant-pill" id="grantPill" title="Allow all for 30 min: Alil stops asking in every channel (UI, Telegram, terminal). Commands after reading web content, and Alil's own policy/ledger files, are still asked. Hard denies still deny.">🔒 ask each step</button>
     <span class="spacer"></span>
     <div class="toggle">
       <button id="tabChat" class="active">Chat</button>

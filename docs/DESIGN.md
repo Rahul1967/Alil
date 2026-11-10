@@ -148,7 +148,30 @@ resolved approval also records `approvalWaitMs`.
 
 Each approval request also says whether a standing grant would be honoured (`grantable`) and, if
 not, why (`notGrantableBecause`): a tainted, high-risk, execute or `fresh` action is approved every
-time, so a channel must not offer a grant for it (the terminal shows `[g]` only when it would work).
+time. The per-tool `GrantStore` stays in the boundary but no channel offers it any more; the
+session grant below replaced it as the one way to stop repeated prompts.
+
+### Session grant — "allow all for 30 minutes" (operator decision 2026-11-10)
+
+Research turns produced 16+ prompts per turn (every step after a web read is asked), and the
+per-tool grant could not cover tainted actions, so it never helped. The operator chose one shared,
+time-boxed grant instead (`src/policy/approval/session-grant.ts`):
+
+- **One grant, every channel.** Stored in memory.db's `kv` table (`grant:session`), read fresh on
+  every check, so a grant started in Telegram stops prompts in the browser and the terminal too.
+  Started by "Approve + allow all 30 min" on any prompt, the 🔒/🔓 pill in the UI header, or
+  `/grant`; ended by `/revoke`, the pill, or expiry. Starting again extends it to a full 30 min.
+- **It only answers questions.** Every `deny` (rules, provenance, credential hook, scheduling from a
+  tainted turn) runs first and still denies.
+- **Still asked while active:** a command / high-risk action in a turn that read untrusted content
+  (the prompt-injection path; provenance already hard-denies most of these — this is the backstop),
+  any `critical` action (Alil's own policy, ledger, secrets), and `fresh` rules (lenses, the
+  uploaded-file exception). The prompt says so: `ApprovalRequest.sessionGrant.{coversThis,because}`.
+- **Visible and audited.** Ledger records `grant.session` start/revoke (who, which channel, expiry)
+  and every covered action as `resolution: grant-covered, sessionGrant: <id>`. Telegram announces a
+  grant started or ended from another channel; the UI pill shows the countdown.
+- **Fails closed.** An unreadable row, an expiry longer than 30 min after its start, or a start in
+  the future is no grant. Without memory.db the grant is per-process.
 
 ### Approval binding (TOCTOU defense)
 
