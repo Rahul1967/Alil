@@ -218,6 +218,13 @@ async function loadLenses() {
     const j = await (await fetch("/api/lens")).json();
     lensSelect.replaceChildren(new Option("none", ""));
     for (const l of j.lenses || []) lensSelect.appendChild(new Option(l.title + (l.policyRules ? " 🔒" : ""), l.id));
+    // A lens that failed to load is listed (disabled) with its error — never silently missing.
+    for (const e of j.errors || []) {
+      const o = new Option(`⚠ ${e.id} — failed to load`, "");
+      o.disabled = true;
+      o.title = e.error;
+      lensSelect.appendChild(o);
+    }
     lensSelect.value = j.active || "";
     lensSelect.title = (j.errors || []).map((e) => e.error).join("\n") || "";
   } catch { /* server unreachable — health() reports it */ }
@@ -1293,7 +1300,29 @@ async function pollActivity() {
       if ((j.items || []).length) scrollDown();
     }
     activityAfter = j.last ?? activityAfter;
+    stopState.running = j.running || [];
+    stopState.pending = j.pendingApprovals || 0;
+    renderStop();
   } catch { /* transient */ }
+}
+
+// ⏹ is live only when there is something to stop: a turn running in any channel, a pending
+// approval, or allow-all. Otherwise it is greyed out and says why.
+const stopState = { running: [], pending: 0 };
+function renderStop() {
+  const btn = document.getElementById("stopBtn");
+  if (!btn || btn.dataset.busy === "1") return;
+  const reasons = [];
+  if (stopState.running.length) reasons.push(`running: ${[...new Set(stopState.running)].join(", ")}`);
+  if (stopState.pending) reasons.push(`${stopState.pending} approval${stopState.pending > 1 ? "s" : ""} waiting`);
+  if (grantState.active) reasons.push("allow-all on");
+  const live = reasons.length > 0;
+  btn.disabled = !live;
+  btn.classList.toggle("idle", !live);
+  btn.textContent = live ? "⏹ stop" : "⏹ idle";
+  btn.title = live
+    ? `Stop now (${reasons.join(" · ")}): stops the running turn in every channel, cancels pending approvals and running commands, ends allow-all.`
+    : "Nothing to stop: no turn is running in any channel, no approval is waiting, allow-all is off.";
 }
 setInterval(pollActivity, 1000);
 void pollActivity();
@@ -1302,6 +1331,7 @@ const stopBtn = document.getElementById("stopBtn");
 if (stopBtn) {
   stopBtn.addEventListener("click", async () => {
     stopBtn.disabled = true;
+    stopBtn.dataset.busy = "1";
     try {
       await fetch("/api/stop", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
       // Drop any approval cards still on screen: the boundary has already given up on them.
@@ -1311,9 +1341,10 @@ if (stopBtn) {
         const h = c.querySelector(".approval-head");
         if (h) h.textContent = "Stopped — not run";
       }
-      void pollActivity();
     } finally {
-      stopBtn.disabled = false;
+      stopBtn.dataset.busy = "";
+      await refreshGrant();
+      await pollActivity(); // re-derives whether ⏹ should stay live
     }
   });
 }
@@ -1333,6 +1364,7 @@ function renderGrant() {
     grantPill.textContent = "🔒 ask each step";
     grantPill.classList.remove("on");
   }
+  if (typeof renderStop === "function") renderStop();
 }
 async function refreshGrant(method = "GET") {
   try {

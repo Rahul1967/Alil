@@ -158,7 +158,9 @@ function validateOverlayRule(id: string, i: number, r: unknown): PolicyRule {
 export function parseLensFile(raw: string, expectedId?: string): Lens {
   let parsed;
   try {
-    parsed = parseFrontmatter(raw);
+    // Tolerate a BOM or indentation/blank lines before the opening `---` (a pasted or re-indented
+    // file, 2026-11-13: "    ---" silently dropped the lens).
+    parsed = parseFrontmatter(raw.replace(/^\uFEFF?\s*(?=---\r?\n)/, ""));
   } catch (e) {
     throw new LensError(`lens${expectedId ? ` "${expectedId}"` : ""}: frontmatter is not valid YAML (${(e as Error).message})`);
   }

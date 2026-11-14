@@ -13,6 +13,7 @@ import type {
   Clock,
 } from "./types.ts";
 import { systemClock, DEFAULT_PROVIDER_RETRY } from "./types.ts";
+import { toolResultGuidance, TRUNCATED_CALL_RESULT } from "./tool-feedback.ts";
 import { Guards } from "./guards.ts";
 import { initialMessages } from "./context-assembler.ts";
 import type { ProviderRegistry } from "../providers/registry.ts";
@@ -174,7 +175,9 @@ export class Brain {
           // Transient failures (throttling, 5xx, network) get bounded exponential backoff with
           // jitter (BEST_PRACTICES §8); anything else fails closed at once.
           if (err instanceof ProviderError && err.retryable && attempt < retry.maxRetries) {
-            const delay = retry.baseDelayMs * 2 ** attempt + Math.floor(Math.random() * retry.baseDelayMs);
+            const backoff = Math.min(retry.baseDelayMs * 2 ** attempt, retry.maxDelayMs ?? Infinity) + Math.floor(Math.random() * retry.baseDelayMs);
+            // The server's retry-after wins when longer (bounded: a minute at most per wait).
+            const delay = Math.max(backoff, Math.min(err.retryAfterMs ?? 0, 60_000));
             attempt++;
             if (!(await sleepUnlessAborted(delay, signal))) return aborted();
             continue;
@@ -276,6 +279,18 @@ export class Brain {
         };
       }
 
+      // Cut off by the output limit mid-tool-call: the arguments may be truncated (a partial object
+      // still parses), so nothing in this reply runs. Each call gets an error result telling the
+      // model to retry with smaller input; the iteration guard bounds repeats.
+      if (response.stopReason === "max_tokens") {
+        const toolResults: ToolResultBlock[] = response.toolCalls.map((call) => {
+          observer?.onToolResult?.({ tool: call.tool, outcome: "error", summary: "not run: reply cut off at the output limit", callId: call.id, durationMs: 0 });
+          return { toolCallId: call.id, content: TRUNCATED_CALL_RESULT, isError: true };
+        });
+        messages.push({ role: "tool", toolResults });
+        continue;
+      }
+
       // Hand each proposed action to the boundary, collecting the results for this turn.
       // The brain does not execute or judge; a denied action is observed, never retried.
       // All results for the turn are appended as ONE tool message: the provider APIs
@@ -304,6 +319,7 @@ export class Brain {
         toolResults.push({
           toolCallId: call.id,
           content: toolResultContent(result),
+          ...(result.outcome !== "ok" ? { isError: true } : {}),
           ...(result.resultImages && result.resultImages.length > 0
             ? { images: result.resultImages.map((i) => ({ data: i.data, mediaType: i.mediaType })) }
             : {}),
@@ -357,7 +373,7 @@ function toolResultContent(result: ToolResult): string {
         : typeof result.data === "string"
           ? result.data
           : JSON.stringify(result.data)
-      : `[${result.outcome}] ${result.summary}`;
+      : `[${result.outcome}] ${result.summary}\n${toolResultGuidance(result)}`;
   // Fence ingested/tainted content so an injection in a fetched page or document lands in an
   // information position, not an instruction position (BEST_PRACTICES §4).
   const rp = result.resultProvenance;

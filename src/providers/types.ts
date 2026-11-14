@@ -60,6 +60,9 @@ export interface ImageBlock {
 export interface ToolResultBlock {
   toolCallId: string;
   content: string;
+  /** The call failed (error, denial, not run). Sent as Anthropic `is_error: true` / Converse
+   * `status: "error"`, so the model reads it as a failure to recover from, not as data. */
+  isError?: boolean;
   /**
    * Optional images produced by a vision-capable read tool (e.g. vision.view). Rendered as native
    * image content blocks by vision providers, placed BEFORE the text per Anthropic's guidance.
@@ -136,12 +139,18 @@ export class ProviderError extends Error {
   readonly status?: number;
   /** The provider's error class (e.g. "ThrottlingException"), for telemetry. */
   readonly errorName?: string;
-  constructor(message: string, retryable: boolean, status?: number, errorName?: string) {
-    super(message);
+  /** Server-requested wait before retrying (`retry-after`); the loop waits at least this long. */
+  readonly retryAfterMs?: number;
+  /** The provider's request id, for support tickets and log correlation. */
+  readonly requestId?: string;
+  constructor(message: string, retryable: boolean, status?: number, errorName?: string, opts: { retryAfterMs?: number; requestId?: string } = {}) {
+    super(opts.requestId ? `${message} [request ${opts.requestId}]` : message);
     this.name = "ProviderError";
     this.retryable = retryable;
     this.status = status;
     if (errorName) this.errorName = errorName;
+    if (opts.retryAfterMs !== undefined) this.retryAfterMs = opts.retryAfterMs;
+    if (opts.requestId) this.requestId = opts.requestId;
   }
 }
 

@@ -39,6 +39,12 @@ export interface ToolResult {
   actionId: string;
   outcome: "ok" | "error" | "denied";
   summary: string;
+  /** Why an `error` happened, so the model gets a fitting next step (runtime/tool-feedback.ts):
+   * transient — network/timeout/429/5xx, already retried where safe; invalid_args — the call's
+   * arguments; stopped — the operator pressed Stop; failed — anything else (won't fix itself). */
+  errorKind?: "transient" | "invalid_args" | "stopped" | "failed";
+  /** How many times the tool ran (>1 when a transient failure was retried). */
+  attempts?: number;
   data?: unknown;
   /** Set when the boundary produced ingested/tainted output (e.g. web.fetch). */
   resultProvenance?: Provenance;

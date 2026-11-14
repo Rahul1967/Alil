@@ -141,6 +141,7 @@ export const webFetch: ToolImpl<WebFetchArgs> = {
   effect: "network",
   risk: "medium",
   reversible: true,
+  idempotent: true, // a GET/search: safe to retry on a network blip
 
   validate(args): ValidateResult<WebFetchArgs> {
     const url = args["url"];

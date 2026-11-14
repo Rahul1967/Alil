@@ -7,6 +7,7 @@ import type {
   StopReason,
 } from "./types.ts";
 import { ProviderError } from "./types.ts";
+import { networkDetail, isRetryableStatus, parseRetryAfter } from "../reliability/transient.ts";
 import { sanitizeToolName, buildNameMap, canonicalName } from "./tool-names.ts";
 
 const MESSAGES_URL = "https://api.anthropic.com/v1/messages";
@@ -72,22 +73,20 @@ export class AnthropicProvider implements Provider {
         throw new ProviderError("anthropic request aborted", false);
       }
       // Network-level failure (DNS, connection reset) — transient, retryable.
-      throw new ProviderError(`network error: ${String(err)}`, true);
+      throw new ProviderError(`can't reach the Anthropic API (network: ${networkDetail(err) ?? "error"}): ${String(err)}`, true, undefined, "NetworkError");
     }
 
     if (!res.ok) {
-      // 408/409/429/5xx are transient; other 4xx are terminal (bad request, auth).
-      const retryable =
-        res.status === 408 ||
-        res.status === 409 ||
-        res.status === 429 ||
-        res.status >= 500;
+      // 408/409/429/5xx (incl. 529 overloaded) are transient; other 4xx are terminal (bad
+      // request, auth). The server's retry-after is honoured by the loop; the request id goes in
+      // the message so a persistent failure can be reported with it.
       const detail = await safeText(res);
-      throw new ProviderError(
-        `anthropic ${res.status}: ${detail}`,
-        retryable,
-        res.status,
-      );
+      const retryAfterMs = parseRetryAfter(res.headers?.get?.("retry-after"));
+      const requestId = res.headers?.get?.("request-id") ?? undefined;
+      throw new ProviderError(`anthropic ${res.status}: ${detail}`, isRetryableStatus(res.status), res.status, undefined, {
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+        ...(requestId ? { requestId } : {}),
+      });
     }
 
     const json = (await res.json()) as AnthropicResponse;
@@ -114,7 +113,7 @@ function toAnthropicMessages(inv: ModelInvocation, vision: boolean): AnthropicMs
         content: (m.toolResults ?? []).map((r) => {
           const hasImages = vision && (r.images?.length ?? 0) > 0;
           if (!hasImages) {
-            return { type: "tool_result", tool_use_id: r.toolCallId, content: r.content };
+            return { type: "tool_result", tool_use_id: r.toolCallId, content: r.content, ...(r.isError ? { is_error: true } : {}) };
           }
           const blocks: unknown[] = [];
           for (const img of r.images ?? []) {
@@ -124,7 +123,7 @@ function toAnthropicMessages(inv: ModelInvocation, vision: boolean): AnthropicMs
             });
           }
           blocks.push({ type: "text", text: r.content });
-          return { type: "tool_result", tool_use_id: r.toolCallId, content: blocks };
+          return { type: "tool_result", tool_use_id: r.toolCallId, content: blocks, ...(r.isError ? { is_error: true } : {}) };
         }),
       };
     }
@@ -189,8 +188,8 @@ function mapResponse(json: AnthropicResponse, names: Map<string, string>): Model
 function mapStop(reason: string | undefined, hasTools: boolean): StopReason {
   if (reason === "refusal") return "refusal";
   if (reason === "model_context_window_exceeded") return "context_overflow";
+  if (reason === "max_tokens") return "max_tokens"; // a cut-off tool call is never run
   if (reason === "tool_use" || hasTools) return "tool_use";
-  if (reason === "max_tokens") return "max_tokens";
   return "end"; // end_turn, stop_sequence, pause_turn (no server tools are used)
 }
 

@@ -18,6 +18,7 @@ import type {
   StopReason,
 } from "./types.ts";
 import { ProviderError } from "./types.ts";
+import { networkDetail, isRetryableStatus } from "../reliability/transient.ts";
 import { sanitizeToolName, buildNameMap, canonicalName } from "./tool-names.ts";
 
 /**
@@ -120,7 +121,7 @@ function toBedrockMessages(inv: ModelInvocation, vision: boolean): BedrockMessag
             if (format) inner.push({ image: { format, source: { bytes: base64ToBytes(img.data) } } });
           }
           inner.push({ text: r.content });
-          return { toolResult: { toolUseId: r.toolCallId, content: inner } };
+          return { toolResult: { toolUseId: r.toolCallId, content: inner, ...(r.isError ? { status: "error" as const } : {}) } };
         }),
       };
     }
@@ -206,24 +207,36 @@ function mapStop(reason: string | undefined, hasTools: boolean): StopReason {
   if (reason === "malformed_model_output" || reason === "malformed_tool_use") return "malformed";
   if (reason === "model_context_window_exceeded") return "context_overflow";
   if (reason === "content_filtered" || reason === "guardrail_intervened") return "refusal";
-  if (reason === "tool_use" || hasTools) return "tool_use";
+  // Cut off by the output limit: any tool call in it may have truncated arguments — the loop
+  // must not run it, so this wins over the presence of tool blocks.
   if (reason === "max_tokens") return "max_tokens";
+  if (reason === "tool_use" || hasTools) return "tool_use";
   return "end"; // end_turn, stop_sequence
 }
 
 function classifyError(err: unknown): ProviderError {
-  const e = err as { name?: string; $metadata?: { httpStatusCode?: number }; message?: string };
+  const e = err as { name?: string; $metadata?: { httpStatusCode?: number; requestId?: string }; message?: string };
   const status = e.$metadata?.httpStatusCode;
+  const requestId = e.$metadata?.requestId;
   const name = e.name ?? "";
+  const opts = requestId ? { requestId } : {};
   // Abort is caller-initiated cancellation — terminal for the turn, never retried.
   if (name === "AbortError" || name === "TimeoutError") {
-    return new ProviderError("bedrock request aborted", false, status, name);
+    return new ProviderError("bedrock request aborted", false, status, name, opts);
+  }
+  // A network blip (DNS, reset, refused, a canceled stream) — transient. The SDK runs with
+  // maxAttempts 1, so this is the only retry there is. Only for errors with no HTTP status: a 4xx
+  // that merely mentions a network word is still the request's fault.
+  const net = status === undefined ? networkDetail(err) : null;
+  if (net) {
+    return new ProviderError(`can't reach Bedrock (network: ${net}): ${e.message ?? String(err)}`, true, undefined, "NetworkError", opts);
   }
   const retryable =
     name === "ThrottlingException" ||
     name === "ModelTimeoutException" ||
+    name === "ModelNotReadyException" ||
     name === "ServiceUnavailableException" ||
     name === "InternalServerException" ||
-    (status !== undefined && (status === 408 || status === 429 || status >= 500));
-  return new ProviderError(`bedrock ${name || "error"}: ${e.message ?? String(err)}`, retryable, status, name || undefined);
+    (status !== undefined && isRetryableStatus(status));
+  return new ProviderError(`bedrock ${name || "error"}: ${e.message ?? String(err)}`, retryable, status, name || undefined, opts);
 }

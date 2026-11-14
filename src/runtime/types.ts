@@ -66,7 +66,9 @@ export interface BrainConfig {
   guards: GuardLimits;
   temperature?: number;
   /** Retries for RETRYABLE provider errors (throttling, 5xx, network), exponential backoff with
-   * jitter. Default { maxRetries: 2, baseDelayMs: 500 }. Non-retryable errors fail at once. */
+   * jitter, each wait capped at maxDelayMs. Default { maxRetries: 4, baseDelayMs: 1000,
+   * maxDelayMs: 8000 } — waits 1+2+4+8 s, riding out a ~15 s network/DNS blip. Non-retryable
+   * errors fail at once. */
   retry?: ProviderRetry;
   /** Prompt caching for models that support it. Default on. */
   promptCache?: boolean;
@@ -75,9 +77,11 @@ export interface BrainConfig {
 export interface ProviderRetry {
   maxRetries: number;
   baseDelayMs: number;
+  /** Upper bound on one wait (before jitter). Default: no cap. */
+  maxDelayMs?: number;
 }
 
-export const DEFAULT_PROVIDER_RETRY: ProviderRetry = { maxRetries: 2, baseDelayMs: 500 };
+export const DEFAULT_PROVIDER_RETRY: ProviderRetry = { maxRetries: 4, baseDelayMs: 1000, maxDelayMs: 8000 };
 
 export interface GuardLimits {
   maxIterations: number; // default 10

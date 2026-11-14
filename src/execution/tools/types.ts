@@ -94,6 +94,12 @@ export interface ToolImpl<T = Record<string, unknown>> {
   readonly effect: Effect;
   readonly risk: Risk;
   readonly reversible: boolean;
+  /**
+   * Safe to run again unchanged after a transient failure (network, timeout, 429/5xx): repeating
+   * it changes nothing in the world. Read tools are assumed so; a network tool must say so
+   * (web.search, web.fetch). Never set on anything that writes, sends, pays or executes.
+   */
+  readonly idempotent?: boolean;
   validate(args: Record<string, unknown>): ValidateResult<T>;
   /**
    * Optional per-call classification from OPERATOR configuration (never from the model): e.g.
