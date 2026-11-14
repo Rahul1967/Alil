@@ -10,6 +10,8 @@ import { PolicyBoundary, YamlRuleSource, LayeredRuleSource, credentialBlock, Gra
 import type { SessionGrantState } from "../policy/index.ts";
 import { selfProtection } from "../policy/self-protect.ts";
 import { StopSwitch, kvStopStore } from "../reliability/stop-switch.ts";
+import { RunningRegistry, kvRunningStore } from "./running.ts";
+import type { RunningRow } from "./running.ts";
 import { fileURLToPath } from "node:url";
 import type { ApprovalPort } from "../policy/index.ts";
 import { ToolRegistry, Executor, Sandbox, ReadTracker, RegistryToolCatalog, DEFAULT_TOOLS } from "../execution/index.ts";
@@ -72,8 +74,10 @@ export interface ChannelBinding {
    * in the process that runs the turn. The channel shows it (with its Stop button). */
   onAutoApproved?: (e: AutoApproved) => void;
   /** The operator pressed Stop (here or in another channel): the channel can drop pending prompts
-   * and tell the user. `by` is the channel the stop came from. */
-  onStopped?: (by: string) => void;
+   * and tell the user. `by` is the channel the stop came from; `stopped` (known only in the process
+   * where Stop was pressed) lists the channels that were running a turn; `grantEnded` says whether
+   * allow-all was on. */
+  onStopped?: (e: { by: string; stopped?: string[]; grantEnded?: boolean }) => void;
 }
 
 /** One call the 30-minute allow-all approved without asking. */
@@ -182,6 +186,7 @@ export class Alil {
   readonly #heartbeats: Heartbeats;
   readonly #sessionGrant: SessionGrant;
   readonly #stop: StopSwitch;
+  readonly #running: RunningRegistry;
   #stopPoll: ReturnType<typeof setInterval> | null = null;
   #monitor: InvariantMonitor | null = null;
   #sweepTimer: ReturnType<typeof setInterval> | null = null;
@@ -214,6 +219,7 @@ export class Alil {
     this.#heartbeats = built.heartbeats;
     this.#sessionGrant = built.sessionGrant;
     this.#stop = built.stop;
+    this.#running = built.running;
     this.#recoverInterruptedTurn();
   }
 
@@ -342,7 +348,7 @@ export class Alil {
         .catch((err) => this.#telemetry.error("scheduler.fireEvent", err));
     }
     // The queue may start this callback from another turn's async chain; re-enter our context.
-    return this.#queue.submit((queueSignal): Promise<BrainTurn> => withTurn(ctx, () => this.#lenses.withTurnLens(opts.lens, async (): Promise<BrainTurn> => {
+    return this.#queue.submit((queueSignal): Promise<BrainTurn> => withTurn(ctx, () => this.#markRunning(ctx.turnId, () => this.#lenses.withTurnLens(opts.lens, async (): Promise<BrainTurn> => {
       const startedAt = Date.now();
       const at = new Date(startedAt).toISOString();
       const lens = this.#lenses.active();
@@ -403,7 +409,7 @@ export class Alil {
         ...(opts.label ? { label: opts.label } : {}), ...lensField, ...(modelId !== this.#defaultModel ? { model: modelId } : {}),
       });
       return turn;
-    })), opts.preempt ? { preempt: true } : {});
+    }))), opts.preempt ? { preempt: true } : {});
   }
 
   /**
@@ -553,16 +559,28 @@ export class Alil {
    * queued behind it, a pending approval, a running tool (shell: its whole process group) — and end
    * allow-all. A message sent after the stop runs normally. Recorded in the audit ledger.
    */
-  hardStop(): { grantEnded: boolean } {
+  hardStop(): { grantEnded: boolean; stopped: string[] } {
+    // What was running, in any channel — so the reply can say what was stopped (or that nothing was).
+    const stopped = [...new Set(this.#running.list().map((r) => r.channel))];
     const rec = this.#stop.stop(this.channel);
     const g = this.revokeSessionGrant();
-    this.#audit.append("hardstop", { by: this.channel, stoppedAt: new Date(rec.at).toISOString(), busy: this.#queue.busy, queued: this.#queue.depth, grantEnded: g !== null });
-    this.#onStopped(this.channel);
-    return { grantEnded: g !== null };
+    this.#audit.append("hardstop", { by: this.channel, stoppedAt: new Date(rec.at).toISOString(), stopped, queued: this.#queue.depth, grantEnded: g !== null });
+    this.#onStopped(this.channel, stopped, g !== null);
+    return { grantEnded: g !== null, stopped };
   }
 
-  #onStopped(by: string): void {
-    try { this.#binding.onStopped?.(by); } catch { /* display only */ }
+  /** Channels running a turn right now, in any process (for a Stop button: is there anything to stop?). */
+  running(): RunningRow[] {
+    return this.#running.list();
+  }
+
+  async #markRunning<T>(turnId: string, fn: () => Promise<T>): Promise<T> {
+    this.#running.begin(turnId);
+    try { return await fn(); } finally { this.#running.end(); }
+  }
+
+  #onStopped(by: string, stopped?: string[], grantEnded?: boolean): void {
+    try { this.#binding.onStopped?.({ by, ...(stopped ? { stopped } : {}), ...(grantEnded !== undefined ? { grantEnded } : {}) }); } catch { /* display only */ }
   }
 
   /** Record that a long-running loop owned by the channel (e.g. the Telegram poller) is alive. */
@@ -696,6 +714,7 @@ interface BuiltCore {
   heartbeats: Heartbeats;
   sessionGrant: SessionGrant;
   stop: StopSwitch;
+  running: RunningRegistry;
 }
 
 /**
@@ -806,6 +825,7 @@ export function createAlil(config: AlilConfig, binding: ChannelBinding): Alil {
   // Shared across processes through memory.db; without memory it is this process's alone.
   const sessionGrant = new SessionGrant({ channel: binding.channel, ...(memory ? { store: kvSessionGrantStore(memory.db) } : {}) });
   const stop = new StopSwitch(memory ? { store: kvStopStore(memory.db) } : {});
+  const running = new RunningRegistry({ channel: binding.channel, ...(memory ? { store: kvRunningStore(memory.db) } : {}) });
 
   // On-demand MCP layer: load server configs (if any) and build a lazily-connecting registry. The
   // mcp.* meta-tools are always advertised (3 stable, cheap entries), but individual MCP tool
@@ -923,7 +943,7 @@ export function createAlil(config: AlilConfig, binding: ChannelBinding): Alil {
     },
   });
 
-  alil = new Alil(config, binding, { brain, actions: boundary, planService, ledger: audit, auditSink, logger, memory, episodes, world, dossier, ingestion, scheduler, eventBus, mcp: mcpRegistry, lenses, registry, telemetry, heartbeats, sessionGrant, stop });
+  alil = new Alil(config, binding, { brain, actions: boundary, planService, ledger: audit, auditSink, logger, memory, episodes, world, dossier, ingestion, scheduler, eventBus, mcp: mcpRegistry, lenses, registry, telemetry, heartbeats, sessionGrant, stop, running });
   return alil;
 }
 

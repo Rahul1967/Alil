@@ -10,7 +10,7 @@
  */
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
-import { createAlil, debugEnabled, handleLensCommand } from "../src/app/index.ts";
+import { createAlil, debugEnabled, handleLensCommand, stopNotice } from "../src/app/index.ts";
 import type { ChannelBinding } from "../src/app/index.ts";
 import type { ApprovalPort, ApprovalRequest, ApprovalDecision } from "../src/policy/index.ts";
 import type { BrainObserver } from "../src/runtime/types.ts";
@@ -73,7 +73,7 @@ const binding: ChannelBinding = {
   // In debug mode the richer debug trace replaces this display observer, so we don't print twice.
   ...(debug ? {} : { observer }),
   onAutoApproved: (e) => console.log(`  🔓 auto-approved (allow-all): ${e.tool} ${e.args}`),
-  onStopped: (by) => { if (by !== "terminal") stdout.write(`\n  ⏹ stopped from ${by} — allow-all is off\n`); },
+  onStopped: (e) => { stdout.write(`\n  ${stopNotice(e, "terminal")}\n`); },
   notify: async (text, meta) => {
     const tag = meta.source === "scheduled" ? `⏰ ${meta.label ?? ""}` : meta.source === "alert" ? "[Alil health]" : `🔔 (ambient · ${meta.label ?? ""})`;
     stdout.write(`\n${tag} › ${text}\n\nyou › `);
@@ -89,7 +89,7 @@ let current: AbortController | null = null;
 process.on("SIGINT", () => {
   // Ctrl-C during a turn is the Hard Stop: this turn, any other channel's turn, pending approvals and
   // running commands all stop, and allow-all ends.
-  if (current) { current.abort(); current = null; const { grantEnded } = alil.hardStop(); console.log(`\n  ⏹ stopped everywhere${grantEnded ? " · allow-all ended" : ""}\n`); }
+  if (current) { current.abort(); current = null; alil.hardStop(); /* onStopped prints the notice */ }
   else { console.log("\nbye"); alil.stop(); process.exit(0); }
 });
 
@@ -130,8 +130,7 @@ for (;;) {
     continue;
   }
   if (text === "/stop") {
-    const { grantEnded } = alil.hardStop();
-    console.log(`  ⏹ stopped everywhere${grantEnded ? " · allow-all ended" : ""}`);
+    alil.hardStop(); // onStopped prints what was stopped (or that nothing was running)
     continue;
   }
   if (text === "/revoke") {

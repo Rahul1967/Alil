@@ -57,6 +57,7 @@ export const webSearch: ToolImpl<WebSearchArgs> = {
   effect: "network",
   risk: "low",
   reversible: true,
+  idempotent: true, // a GET/search: safe to retry on a network blip
 
   validate(args): ValidateResult<WebSearchArgs> {
     const query = args["query"];

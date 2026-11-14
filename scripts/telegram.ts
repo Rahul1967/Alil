@@ -11,6 +11,7 @@
 import { randomUUID } from "node:crypto";
 import { createAlil, debugEnabled, handleLensCommand } from "../src/app/index.ts";
 import type { ChannelBinding, AutoApproved } from "../src/app/index.ts";
+import { stopNotice } from "../src/app/index.ts";
 import type { ApprovalPort, ApprovalRequest, ApprovalDecision } from "../src/policy/index.ts";
 import { TelegramClient, isForwarded, runTelegramLoop } from "../src/channels/telegram.ts";
 import type { TelegramMessage, TelegramCallbackQuery } from "../src/channels/telegram.ts";
@@ -97,8 +98,8 @@ async function approvePlanViaTelegram(goal: string, nodes: PlanNode[]): Promise<
 
 async function onCallback(cbq: TelegramCallbackQuery): Promise<void> {
   if (cbq.data === "stop") {
-    const { grantEnded } = alil.hardStop();
-    await client.answerCallbackQuery(cbq.id, grantEnded ? "Stopped ⏹ · allow-all ended" : "Stopped ⏹");
+    const r = alil.hardStop(); // onStopped posts the full notice
+    await client.answerCallbackQuery(cbq.id, r.stopped.length || r.grantEnded ? "Stopped ⏹" : "Nothing was running");
     return;
   }
   const [kind, tok] = (cbq.data ?? "").split(":");
@@ -139,9 +140,9 @@ const binding: ChannelBinding = {
   channel: CHANNEL,
   approvals,
   onAutoApproved: showAutoApproved,
-  onStopped: (by) => {
+  onStopped: (e) => {
     seenGrant = null; // the grant ended with the stop; don't also announce "revoked"
-    void client.sendMessage(allowedUserId, by === CHANNEL ? "⏹ Stopped. Allow-all is off — Alil asks for approval again." : `⏹ Stopped from ${by}. Allow-all is off — Alil asks for approval again.`).catch(() => {});
+    void client.sendMessage(allowedUserId, stopNotice(e, CHANNEL)).catch(() => {});
   },
   notify: async (text, meta) => {
     if (meta.source === "alert") return void (await client.sendMessage(allowedUserId, `[Alil health] ${text}`));

@@ -879,7 +879,32 @@ heartbeats (shared through `memory.db`, so the browser sees the Telegram poller)
 telemetry drops — 503 when anything fails.
 
 **Reliability fixes this rests on.** Bedrock retries in one layer only (the SDK's own retries are
-off, `maxAttempts: 1`; the loop's backoff stays), so a throttled call is ≤ 3 attempts, not 9.
+off, `maxAttempts: 1`; the loop's backoff stays), so a call is ≤ 5 attempts, not 25. Because that
+loop retry is the only one, a network blip — DNS `EAI_AGAIN`, reset/refused, a canceled stream, on the
+error or anywhere in its `cause` chain, and only when there is no HTTP status — is classified
+retryable (`NetworkError`, "can't reach Bedrock"). Backoff is 1+2+4+8 s (each wait capped at 8 s, plus
+jitter), so a ~15 s outage no longer ends the turn; a Stop or abort still ends it at once.
+
+**Resilient tool calls** (Claude docs: *Handle tool calls*, *API errors*; 2026-11-14).
+- *Every failure goes back as an error, never dropped.* A failed, denied or unexecuted call is sent
+  with `is_error: true` (Anthropic) / `status: "error"` (Converse), so the model reads it as a
+  failure to recover from, not as data.
+- *Instructive messages.* The result says what went wrong **and what to do next**
+  (`runtime/tool-feedback.ts`), keyed by `ToolResult.errorKind`: `transient` → try another source,
+  don't loop; `invalid_args` → fix the arguments; `failed` → change the input or approach; `stopped`
+  → stop and report; denied → don't repeat it, explain or take another allowed route; unknown tool →
+  use only listed tools.
+- *Transient retries in the harness.* The executor retries a transient failure (network/DNS,
+  timeout, 408/409/429/5xx — `reliability/transient.ts`) up to 2 more times (0.5 s, 1 s + jitter)
+  — only for tools safe to repeat: `effect: "read"`, or `idempotent: true` (web.search, web.fetch).
+  Anything that writes, sends, pays or executes runs exactly once; MCP calls keep their own
+  read-only-only retry. A Stop during the backoff ends it at once.
+- *Truncated calls are never run.* A reply cut off by `max_tokens` maps to `max_tokens` even when it
+  holds tool blocks (a partial object still parses); its calls get a "not run — call again with
+  smaller input" error result.
+- *Model API errors* carry the request id in the message (`[request …]`), Bedrock
+  `ModelNotReadyException` and Anthropic 529 are retryable, and a server `retry-after` is honoured
+  (the wait is the longer of backoff and retry-after, at most 60 s).
 Providers keep the raw stop reason: a refusal / content filter / guardrail is reported as such and
 not nudged, malformed output is retried and never executed, and a context overflow halts with a
 clear reason instead of passing as an empty "end". Telegram 429 retries count as attempts and their

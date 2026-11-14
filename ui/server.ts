@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
 import type { BrainObserver } from "../src/runtime/types.ts";
 import type { ApprovalPort, ApprovalRequest, ApprovalDecision } from "../src/policy/index.ts";
-import { createAlil, debugEnabled, handleLensCommand } from "../src/app/index.ts";
+import { createAlil, debugEnabled, handleLensCommand, stopNotice } from "../src/app/index.ts";
 import type { ChannelBinding } from "../src/app/index.ts";
 import type { PlanNode } from "../src/runtime/index.ts";
 import { buildDossierGraph } from "../src/dossier/index.ts";
@@ -109,9 +109,9 @@ const binding: ChannelBinding = {
   approvals,
   observer,
   onAutoApproved: (e) => pushActivity("auto", `${e.tool} ${e.args}`),
-  onStopped: (by) => {
+  onStopped: (e) => {
     for (const p of [...pendingApprovals.values()]) p.resolve({ approved: false, outcome: "declined", reason: "stopped" });
-    pushActivity("stop", by === CHANNEL ? "Stopped. Allow-all is off — Alil asks again." : `Stopped from ${by}. Allow-all is off — Alil asks again.`);
+    pushActivity("stop", stopNotice(e, CHANNEL).replace(/^⏹ /, ""));
   },
   notify: async (text, meta) => {
     proactive.push({ id: ++proactiveSeq, text, source: meta.source, label: meta.label ?? "", at: new Date().toISOString() });
@@ -418,7 +418,9 @@ async function handle(req: import("node:http").IncomingMessage, res: import("nod
   }
   if (req.method === "GET" && url.pathname === "/api/activity") {
     const after = Number(url.searchParams.get("after") ?? 0) || 0;
-    return json(200, { items: activity.filter((a) => a.id > after), last: activitySeq });
+    // `running`: channels with a turn in flight (any process) — the page enables ⏹ only when there
+    // is something to stop (a running turn, a pending approval, or allow-all).
+    return json(200, { items: activity.filter((a) => a.id > after), last: activitySeq, running: alil.running().map((r) => r.channel), pendingApprovals: pendingApprovals.size });
   }
 
   // ── Shared 30-minute "allow all" (same grant as Telegram and the terminal) ──────────────────
