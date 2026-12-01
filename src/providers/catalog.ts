@@ -45,6 +45,19 @@ export const CATALOG: readonly ModelSpec[] = [
     pricing: { inputPerMTok: 2, outputPerMTok: 10 },
     capabilities: { tools: true, streaming: true, vision: true, promptCache: true },
   },
+  // Claude Sonnet 5.5 — successor to Sonnet 5 at the same list price ($2 / $10 per MTok; cache
+  // reads $0.10). Limits kept equal to the Sonnet 5 entry so switching changes the model, not the
+  // turn budgets. Alil sends no temperature/top_p (Sonnet 5.5 rejects non-default sampling) and no
+  // thinking config (it runs adaptive by default).
+  {
+    id: "global.anthropic.claude-sonnet-5-5",
+    provider: "bedrock",
+    displayName: "Claude Sonnet 5.5 (Bedrock)",
+    contextWindow: 200_000,
+    maxOutputTokens: 8_192,
+    pricing: { inputPerMTok: 2, outputPerMTok: 10, cacheReadPerMTok: 0.1 },
+    capabilities: { tools: true, streaming: true, vision: true, promptCache: true },
+  },
 ];
 
 export function getModel(id: string): ModelSpec | undefined {

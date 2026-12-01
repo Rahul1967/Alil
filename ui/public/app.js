@@ -389,14 +389,17 @@ function hasActionableApproval() {
   return document.querySelector(".approval:not(.resolved)") !== null;
 }
 
+let busy = false;
+
 async function submit(text) {
   const attachments = pendingAttachments;
   pendingAttachments = [];
   renderTray();
   const shown = attachments.length > 0 ? `${text}${text ? "\n" : ""}📎 ${attachments.map((a) => a.filename).join(", ")}` : text;
   addMessage("user", shown);
+  // Only Send is locked while a turn runs; the input stays editable so the next message can be drafted.
+  busy = true;
   send.disabled = true;
-  input.disabled = true;
   const typing = addTyping();
   activeTyping = typing;
   // Approvals are polled by the always-on poller (bottom of file), so a parked approval renders
@@ -424,14 +427,15 @@ async function submit(text) {
     addNote("network error: " + e.message);
   } finally {
     activeTyping = null;
+    busy = false;
     send.disabled = false;
-    input.disabled = false;
     input.focus();
   }
 }
 
 form.addEventListener("submit", (e) => {
   e.preventDefault();
+  if (busy) return; // Enter while a turn runs keeps the draft in the box instead of sending it
   const text = input.value.trim();
   if (!text && pendingAttachments.length === 0) return;
   input.value = "";
